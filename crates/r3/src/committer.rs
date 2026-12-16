@@ -4,7 +4,8 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 
 use tempodb_primitives::{
-    BlockNum, CommitmentMode, Epoch, Error, H256, Result, StaticVec, blake3_hash_leaf, fast_hash64,
+    BlockNum, CommitmentMode, Epoch, Error, H256, Result, StaticVec, WorkerPool, blake3_hash_leaf,
+    fast_hash64,
 };
 
 use crate::blake3_tree::{DEFAULT_BUCKET_BITS, FlatBinaryBlake3Committer};
@@ -262,10 +263,29 @@ impl UnifiedCommitter {
         }
     }
 
+    pub fn upsert_sharded_with_pool(
+        &mut self,
+        shard_batches: &[Vec<(H256, LeafVal)>; 16],
+        epoch: u64,
+        pool: &WorkerPool,
+    ) -> Result<()> {
+        match self {
+            Self::EthMpt(r3) => r3.upsert_sharded_with_pool(shard_batches, epoch, pool),
+            Self::BinaryBlake3(b3) => b3.upsert_sharded_with_pool(shard_batches, pool),
+        }
+    }
+
     pub fn compute_root(&mut self, threads: usize) -> Result<H256> {
         match self {
             Self::EthMpt(r3) => r3.compute_root(threads),
             Self::BinaryBlake3(b3) => b3.compute_root(threads),
+        }
+    }
+
+    pub fn compute_root_with_pool(&mut self, pool: &WorkerPool) -> Result<H256> {
+        match self {
+            Self::EthMpt(r3) => r3.compute_root_with_pool(pool),
+            Self::BinaryBlake3(b3) => b3.compute_root_with_pool(pool),
         }
     }
 

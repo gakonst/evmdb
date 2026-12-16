@@ -21,8 +21,8 @@ use tempodb_pages::{
 };
 use tempodb_primitives::{
     Account, Address, BlockNum, CommitmentMode, EMPTY_ROOT_HASH, EXPIRY_IMMORTAL, Error,
-    ForkPolicy, H256, NonceMode, PAGE_SIZE, Refusal, Result, StaticVec, U256, keccak256,
-    keccak256_x8,
+    ForkPolicy, H256, NonceMode, PAGE_SIZE, Refusal, Result, StaticVec, U256, WorkerPool,
+    keccak256, keccak256_x8,
 };
 use tempodb_r3::{
     DeferredRootPipeline, LeafVal, MAX_BUCKET_BITS, MIN_BUCKET_BITS, NoopReveal, UnifiedCommitter,
@@ -205,6 +205,7 @@ pub struct ShardedTempoDb<E: IoEngine> {
     pub committer: UnifiedCommitter,
     pub delayed_root: DeferredRootPipeline,
     pub wal: MirroredWal,
+    pool: WorkerPool,
     // Read-only-safe account balance mirror for lock-free Sync base_reader during parallel MVCC.
     hot_accounts_ro: HotSlotTable,
     // Tip tracking.
@@ -222,7 +223,7 @@ pub struct ShardedTempoDb<E: IoEngine> {
     accepted_specs_scratch: StaticVec<ShardedTxSpec>,
     tx_hints_scratch: StaticVec<TxAccessHints>,
     final_writes_scratch: Vec<(StateKey, U256)>,
-    write_expiry_scratch: Vec<(StateKey, u32)>,
+    write_expiry_scratch: Vec<(StateKey, u32, u32)>,
     l1_merge_scratch: StaticVec<L1Record>,
     expiring_slots: Vec<ExpiringSlotMeta>,
     wal_delta_scratch: BlockDelta,
@@ -686,6 +687,7 @@ impl<E: IoEngine> ShardedTempoDb<E> {
             committer,
             delayed_root,
             wal,
+            pool: WorkerPool::new(cfg.threads),
             hot_accounts_ro,
             last_block_num: 0,
             last_state_root: genesis_root,
@@ -910,12 +912,12 @@ impl<E: IoEngine> ShardedTempoDb<E> {
                 valid_before: tx.valid_before,
             })?;
         }
-        let ndb_stats = self.ndb.process_block_parallel(
+        let ndb_stats = self.ndb.process_block_with_pool(
             block_timestamp,
             self.ndb_txs_scratch.as_slice(),
             &mut self.ndb_outcomes_scratch[..txs.len()],
             &mut self.ndb_mpt_writes_scratch,
-            self.cfg.threads,
+            &self.pool,
         )?;
 
         let exact_hints = self.policy.enforced_access_lists;
@@ -930,22 +932,34 @@ impl<E: IoEngine> ShardedTempoDb<E> {
                 let rlen = (tx.read_len as usize).min(4);
                 let wlen = (tx.write_len as usize).min(4);
                 let mut wkeys = [StateKey::default(); 4];
-                for (dst, src) in wkeys.iter_mut().zip(tx.writes.iter()).take(wlen) {
+                let mut delta_mask = 0u8;
+                for (w_i, (dst, src)) in wkeys
+                    .iter_mut()
+                    .zip(tx.writes.iter())
+                    .take(wlen)
+                    .enumerate()
+                {
                     *dst = src.0;
+                    if matches!(src.1, MvWrite::DeltaAdd(_)) {
+                        delta_mask |= 1u8 << w_i;
+                    }
                 }
                 let selector = if wrong_pin {
                     tx.selector ^ 0xFFFF_FFFF
                 } else {
                     tx.selector
                 };
-                self.tx_hints_scratch.push(TxAccessHints::with_keys(
-                    accepted_pos,
-                    tx.target,
-                    selector,
-                    &tx.reads[..rlen],
-                    &wkeys[..wlen],
-                    exact_hints,
-                ))?;
+                self.tx_hints_scratch.push(
+                    TxAccessHints::with_keys(
+                        accepted_pos,
+                        tx.target,
+                        selector,
+                        &tx.reads[..rlen],
+                        &wkeys[..wlen],
+                        exact_hints,
+                    )
+                    .with_delta_mask(delta_mask),
+                )?;
             }
         }
 
@@ -1041,11 +1055,11 @@ impl<E: IoEngine> ShardedTempoDb<E> {
                 )
             };
 
-            let exec_report = self.mv_scheduler.execute_block_parallel_into(
+            let exec_report = self.mv_scheduler.execute_block_parallel_into_with_pool(
                 self.tx_hints_scratch.as_slice(),
                 &base_reader,
                 &self.policy,
-                self.cfg.threads,
+                &self.pool,
                 |hints, ctx| {
                     let spec = &specs[hints.hint.tx_idx as usize];
                     let rlen = (spec.read_len as usize).min(4);
@@ -1092,28 +1106,40 @@ impl<E: IoEngine> ShardedTempoDb<E> {
         // or no tx has a non-immortal expiry (eliminates wasted sort on Rungs 0-3!).
         let mut has_any_expiry = false;
         if self.policy.state_expiry {
+            let mut exp_bloom = [0u64; 64]; // 4096-bit stack bloom filter for expiring keys
+            let mut seq = 0u32;
             for spec in self.accepted_specs_scratch.as_slice() {
                 let wlen = (spec.write_len as usize).min(4);
                 for w in 0..wlen {
-                    if spec.writes[w].2 != EXPIRY_IMMORTAL {
+                    let (wkey, _wop, exp) = spec.writes[w];
+                    if exp != EXPIRY_IMMORTAL {
                         has_any_expiry = true;
-                        break;
+                        let bit = (tempodb_mvcc::key_hash(&wkey) as usize) & 4095;
+                        exp_bloom[bit >> 6] |= 1u64 << (bit & 63);
+                        self.write_expiry_scratch.push((wkey, seq, exp));
                     }
-                }
-                if has_any_expiry {
-                    break;
+                    seq = seq.wrapping_add(1);
                 }
             }
             if has_any_expiry {
+                // Also record any immortal overwrites whose key hits the bloom filter so last-writer-wins is exact.
+                let mut seq2 = 0u32;
                 for spec in self.accepted_specs_scratch.as_slice() {
                     let wlen = (spec.write_len as usize).min(4);
                     for w in 0..wlen {
                         let (wkey, _wop, exp) = spec.writes[w];
-                        self.write_expiry_scratch.push((wkey, exp));
+                        if exp == EXPIRY_IMMORTAL {
+                            let bit = (tempodb_mvcc::key_hash(&wkey) as usize) & 4095;
+                            if (exp_bloom[bit >> 6] & (1u64 << (bit & 63))) != 0 {
+                                self.write_expiry_scratch.push((wkey, seq2, exp));
+                            }
+                        }
+                        seq2 = seq2.wrapping_add(1);
                     }
                 }
-                // Stable sort by StateKey preserves tx order so the last entry per key is latest.
-                self.write_expiry_scratch.sort_by_key(|(k, _)| *k);
+                // Unstable sort by (StateKey, seq) preserves tx order with ZERO heap allocations!
+                self.write_expiry_scratch
+                    .sort_unstable_by_key(|&(k, s, _)| (k, s));
             }
         }
 
@@ -1147,7 +1173,7 @@ impl<E: IoEngine> ShardedTempoDb<E> {
                         exp_cursor += 1;
                     }
                     while exp_cursor < exp_len && self.write_expiry_scratch[exp_cursor].0 == key {
-                        expiry_epoch = self.write_expiry_scratch[exp_cursor].1;
+                        expiry_epoch = self.write_expiry_scratch[exp_cursor].2;
                         exp_cursor += 1;
                     }
                 }
@@ -1171,68 +1197,56 @@ impl<E: IoEngine> ShardedTempoDb<E> {
 
             let mut shard_results: [Result<bool>; 16] = core::array::from_fn(|_| Ok(false));
             {
-                let hot_shards = self.hot.shards_mut();
+                struct SyncPtr<T>(*mut T);
+                // SAFETY: Workers access strictly disjoint shard indices in 0..16.
+                unsafe impl<T: Send> Sync for SyncPtr<T> {}
+                impl<T> SyncPtr<T> {
+                    #[inline]
+                    fn ptr(&self) -> *mut T {
+                        self.0
+                    }
+                }
+
+                let hot_ptr = SyncPtr(self.hot.shards_mut().as_mut_ptr());
                 let hot_batches = &self.hot_shard_batches;
-                let l0_batches = &mut self.l0_shard_batches;
-                let commit_outs = &mut self.commit_out_shard_batches;
-                let wal_slots = &mut self.wal_slot_shard_batches;
-                let wal_accts = &mut self.wal_acct_shard_batches;
-                let exp_outs = &mut self.expiring_shard_batches;
+                let l0_ptr = SyncPtr(self.l0_shard_batches.as_mut_ptr());
+                let co_ptr = SyncPtr(self.commit_out_shard_batches.as_mut_ptr());
+                let ws_ptr = SyncPtr(self.wal_slot_shard_batches.as_mut_ptr());
+                let wa_ptr = SyncPtr(self.wal_acct_shard_batches.as_mut_ptr());
+                let ex_ptr = SyncPtr(self.expiring_shard_batches.as_mut_ptr());
+                let res_ptr = SyncPtr(shard_results.as_mut_ptr());
 
-                std::thread::scope(|scope| {
-                    let (first_hot, rest_hot) = hot_shards.split_at_mut(1);
-                    let (first_l0, rest_l0) = l0_batches.split_at_mut(1);
-                    let (first_co, rest_co) = commit_outs.split_at_mut(1);
-                    let (first_ws, rest_ws) = wal_slots.split_at_mut(1);
-                    let (first_wa, rest_wa) = wal_accts.split_at_mut(1);
-                    let (first_ex, rest_ex) = exp_outs.split_at_mut(1);
-                    let (first_res, rest_res) = shard_results.split_at_mut(1);
-
-                    for (
-                        idx,
-                        (
-                            (
-                                ((((shard, l0_out), commit_out), wal_slot_out), wal_acct_out),
-                                exp_out,
-                            ),
-                            res,
-                        ),
-                    ) in rest_hot
-                        .iter_mut()
-                        .zip(rest_l0.iter_mut())
-                        .zip(rest_co.iter_mut())
-                        .zip(rest_ws.iter_mut())
-                        .zip(rest_wa.iter_mut())
-                        .zip(rest_ex.iter_mut())
-                        .zip(rest_res.iter_mut())
-                        .enumerate()
-                    {
-                        let batch = hot_batches[idx + 1].as_slice();
+                self.pool.execute_n(16, |w, nw| {
+                    let chunk = 16usize.div_ceil(nw);
+                    let base = w * chunk;
+                    let end = (base + chunk).min(16);
+                    for (s, hb) in hot_batches.iter().enumerate().take(end).skip(base) {
+                        let batch = hb.as_slice();
                         if batch.is_empty() {
                             continue;
                         }
-                        scope.spawn(move || {
-                            *res = process_hot_shard_batch(
-                                shard,
-                                batch,
-                                l0_out,
-                                commit_out,
-                                wal_slot_out,
-                                wal_acct_out,
-                                exp_out,
-                            );
-                        });
-                    }
-
-                    if !hot_batches[0].is_empty() {
-                        first_res[0] = process_hot_shard_batch(
-                            &mut first_hot[0],
-                            hot_batches[0].as_slice(),
-                            &mut first_l0[0],
-                            &mut first_co[0],
-                            &mut first_ws[0],
-                            &mut first_wa[0],
-                            &mut first_ex[0],
+                        // SAFETY: `s` is unique to worker `w` and within `0..16`.
+                        let shard = unsafe { &mut *hot_ptr.ptr().add(s) };
+                        // SAFETY: `s` is unique to worker `w` and within `0..16`.
+                        let l0_out = unsafe { &mut *l0_ptr.ptr().add(s) };
+                        // SAFETY: `s` is unique to worker `w` and within `0..16`.
+                        let commit_out = unsafe { &mut *co_ptr.ptr().add(s) };
+                        // SAFETY: `s` is unique to worker `w` and within `0..16`.
+                        let wal_slot_out = unsafe { &mut *ws_ptr.ptr().add(s) };
+                        // SAFETY: `s` is unique to worker `w` and within `0..16`.
+                        let wal_acct_out = unsafe { &mut *wa_ptr.ptr().add(s) };
+                        // SAFETY: `s` is unique to worker `w` and within `0..16`.
+                        let exp_out = unsafe { &mut *ex_ptr.ptr().add(s) };
+                        // SAFETY: `s` is unique to worker `w` and within `0..16`.
+                        let res = unsafe { &mut *res_ptr.ptr().add(s) };
+                        *res = process_hot_shard_batch(
+                            shard,
+                            batch,
+                            l0_out,
+                            commit_out,
+                            wal_slot_out,
+                            wal_acct_out,
+                            exp_out,
                         );
                     }
                 });
@@ -1245,39 +1259,61 @@ impl<E: IoEngine> ShardedTempoDb<E> {
                 }
             }
 
-            // Drain per-shard L0, expiring slots, WAL deltas, and route commit keys to 16 nibble shards.
+            // Drain per-shard L0, expiring slots, WAL deltas (fast slice copies), and route commit keys to 16 nibble shards.
             for s in 0..16 {
-                for i in 0..self.l0_shard_batches[s].len() {
-                    let rec = self.l0_shard_batches[s][i];
-                    if self.l0_buffer.len() >= self.l0_buffer.capacity() {
-                        let (flushed, dropped, merged, wamp) =
-                            self.flush_l0_to_l1(current_epoch)?;
-                        l1_flushes += flushed;
-                        l1_expired_dropped += dropped;
-                        l2_merges += merged;
-                        if wamp > 0.0 {
-                            write_amp_bytes_per_update = wamp;
+                let l0_src = self.l0_shard_batches[s].as_slice();
+                if !l0_src.is_empty() {
+                    if self.l0_buffer.len() + l0_src.len() <= self.l0_buffer.capacity() {
+                        self.l0_buffer.extend_from_slice(l0_src)?;
+                    } else {
+                        for i in 0..self.l0_shard_batches[s].len() {
+                            let rec = self.l0_shard_batches[s][i];
+                            if self.l0_buffer.len() >= self.l0_buffer.capacity() {
+                                let (flushed, dropped, merged, wamp) =
+                                    self.flush_l0_to_l1(current_epoch)?;
+                                l1_flushes += flushed;
+                                l1_expired_dropped += dropped;
+                                l2_merges += merged;
+                                if wamp > 0.0 {
+                                    write_amp_bytes_per_update = wamp;
+                                }
+                            }
+                            self.l0_buffer.push(rec)?;
                         }
                     }
-                    self.l0_buffer.push(rec)?;
                 }
-                for &meta in &self.expiring_shard_batches[s] {
-                    if self.expiring_slots.len() < self.expiring_slots.capacity() {
-                        self.expiring_slots.push(meta);
-                    }
+                let exp_rem = self
+                    .expiring_slots
+                    .capacity()
+                    .saturating_sub(self.expiring_slots.len());
+                if exp_rem > 0 && !self.expiring_shard_batches[s].is_empty() {
+                    let take = exp_rem.min(self.expiring_shard_batches[s].len());
+                    self.expiring_slots
+                        .extend_from_slice(&self.expiring_shard_batches[s][..take]);
                 }
-                for &sw in &self.wal_slot_shard_batches[s] {
-                    if self.wal_delta_scratch.slots.len() < self.wal_delta_scratch.slots.capacity()
-                    {
-                        let _ = self.wal_delta_scratch.slots.push(sw);
-                    }
+                let ws_rem = self
+                    .wal_delta_scratch
+                    .slots
+                    .capacity()
+                    .saturating_sub(self.wal_delta_scratch.slots.len());
+                if ws_rem > 0 && !self.wal_slot_shard_batches[s].is_empty() {
+                    let take = ws_rem.min(self.wal_slot_shard_batches[s].len());
+                    let _ = self
+                        .wal_delta_scratch
+                        .slots
+                        .extend_from_slice(&self.wal_slot_shard_batches[s][..take]);
                 }
-                for &aw in &self.wal_acct_shard_batches[s] {
-                    if self.wal_delta_scratch.accounts.len()
-                        < self.wal_delta_scratch.accounts.capacity()
-                    {
-                        let _ = self.wal_delta_scratch.accounts.push(aw);
-                    }
+                let wa_rem = self
+                    .wal_delta_scratch
+                    .accounts
+                    .capacity()
+                    .saturating_sub(self.wal_delta_scratch.accounts.len());
+                if wa_rem > 0 && !self.wal_acct_shard_batches[s].is_empty() {
+                    let take = wa_rem.min(self.wal_acct_shard_batches[s].len());
+                    let _ = self
+                        .wal_delta_scratch
+                        .accounts
+                        .extend_from_slice(&self.wal_acct_shard_batches[s][..take]);
                 }
                 for &(ck, lv) in &self.commit_out_shard_batches[s] {
                     let c_shard = (ck.0[0] >> 4) as usize;
@@ -1289,19 +1325,32 @@ impl<E: IoEngine> ShardedTempoDb<E> {
             }
 
             // Route NDB MPT leaf mutations (3/tx in T11Ring mode, 0 in EpochDrop mode!) into commit shards.
-            for &w in self.ndb_mpt_writes_scratch.as_slice() {
-                if self.wal_delta_scratch.ndb_slots.len()
-                    < self.wal_delta_scratch.ndb_slots.capacity()
-                {
-                    let _ = self.wal_delta_scratch.ndb_slots.push(w);
+            let ndb_src = self.ndb_mpt_writes_scratch.as_slice();
+            if !ndb_src.is_empty() {
+                let ndb_rem = self
+                    .wal_delta_scratch
+                    .ndb_slots
+                    .capacity()
+                    .saturating_sub(self.wal_delta_scratch.ndb_slots.len());
+                if ndb_rem > 0 {
+                    let take = ndb_rem.min(ndb_src.len());
+                    let _ = self
+                        .wal_delta_scratch
+                        .ndb_slots
+                        .extend_from_slice(&ndb_src[..take]);
                 }
-                let lv = leaf_val_for_u256(w.value)?;
-                let c_shard = (w.hashed_slot.0[0] >> 4) as usize;
-                self.commit_shard_batches[c_shard].push((w.hashed_slot, lv));
+                for &w in ndb_src {
+                    let lv = leaf_val_for_u256(w.value)?;
+                    let c_shard = (w.hashed_slot.0[0] >> 4) as usize;
+                    self.commit_shard_batches[c_shard].push((w.hashed_slot, lv));
+                }
             }
 
-            self.committer
-                .upsert_sharded_parallel(&self.commit_shard_batches, block_num)?;
+            self.committer.upsert_sharded_with_pool(
+                &self.commit_shard_batches,
+                block_num,
+                &self.pool,
+            )?;
         } else {
             let mut noop = NoopReveal;
 
@@ -1313,7 +1362,7 @@ impl<E: IoEngine> ShardedTempoDb<E> {
                         exp_cursor += 1;
                     }
                     while exp_cursor < exp_len && self.write_expiry_scratch[exp_cursor].0 == key {
-                        expiry_epoch = self.write_expiry_scratch[exp_cursor].1;
+                        expiry_epoch = self.write_expiry_scratch[exp_cursor].2;
                         exp_cursor += 1;
                     }
                 }
@@ -1445,7 +1494,7 @@ impl<E: IoEngine> ShardedTempoDb<E> {
         // Phase 4: State Root (EthMpt or BinaryBlake3) + TIP-3a Delayed Root
         // ------------------------------------------------------------------
         let parent_root = self.last_state_root;
-        let post_root = self.committer.compute_root(self.cfg.threads)?;
+        let post_root = self.committer.compute_root_with_pool(&self.pool)?;
         let header_root = if self.policy.delayed_root && !self.delayed_root.wrong_delay_lag {
             parent_root
         } else {

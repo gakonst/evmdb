@@ -1,7 +1,8 @@
 //! Sharded Block-STM multi-version memory with first-class commutative deltas.
 
+use core::cell::UnsafeCell;
 use core::fmt;
-use std::sync::Mutex;
+use core::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use tempodb_primitives::checksum::mix64;
@@ -253,6 +254,7 @@ struct ShardInner {
     entries: Box<[VersionEntry]>,
     entry_len: usize,
     scratch: Box<[VersionEntry]>,
+    delta_fold_count: u64,
 }
 
 impl ShardInner {
@@ -268,6 +270,7 @@ impl ShardInner {
             entries: vec![VersionEntry::default(); ecap].into_boxed_slice(),
             entry_len: 0,
             scratch: vec![VersionEntry::default(); ecap.min(4096)].into_boxed_slice(),
+            delta_fold_count: 0,
         }
     }
 
@@ -281,6 +284,7 @@ impl ShardInner {
         }
         self.active_keys_len = 0;
         self.entry_len = 0;
+        self.delta_fold_count = 0;
     }
 
     #[inline]
@@ -452,9 +456,74 @@ impl ShardInner {
     }
 }
 
+/// Cache-line-aligned TTAS spinlock avoiding Linux futex syscalls on 20ns shard critical sections.
+#[repr(align(64))]
+struct SpinLock<T> {
+    locked: AtomicBool,
+    data: UnsafeCell<T>,
+}
+
+// SAFETY: SpinLock enforces mutually exclusive access via Acquire/Release atomic lock.
+unsafe impl<T: Send> Send for SpinLock<T> {}
+// SAFETY: SpinLock enforces mutually exclusive access via Acquire/Release atomic lock.
+unsafe impl<T: Send> Sync for SpinLock<T> {}
+
+struct SpinGuard<'a, T> {
+    lock: &'a SpinLock<T>,
+}
+
+impl<T> SpinLock<T> {
+    fn new(val: T) -> Self {
+        Self {
+            locked: AtomicBool::new(false),
+            data: UnsafeCell::new(val),
+        }
+    }
+
+    #[inline]
+    fn lock(&self) -> SpinGuard<'_, T> {
+        loop {
+            if self
+                .locked
+                .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+                .is_ok()
+            {
+                return SpinGuard { lock: self };
+            }
+            while self.locked.load(Ordering::Relaxed) {
+                core::hint::spin_loop();
+            }
+        }
+    }
+}
+
+impl<T> Deref for SpinGuard<'_, T> {
+    type Target = T;
+    #[inline]
+    fn deref(&self) -> &T {
+        // SAFETY: Lock is held exclusively by this guard.
+        unsafe { &*self.lock.data.get() }
+    }
+}
+
+impl<T> DerefMut for SpinGuard<'_, T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut T {
+        // SAFETY: Lock is held exclusively by this guard.
+        unsafe { &mut *self.lock.data.get() }
+    }
+}
+
+impl<T> Drop for SpinGuard<'_, T> {
+    #[inline]
+    fn drop(&mut self) {
+        self.lock.locked.store(false, Ordering::Release);
+    }
+}
+
 #[repr(align(64))]
 struct AlignedShard {
-    inner: Mutex<ShardInner>,
+    inner: SpinLock<ShardInner>,
 }
 
 /// Preallocated 16-shard Block-STM multi-version memory table.
@@ -466,7 +535,6 @@ pub struct MvMemory {
     block_tx_count: AtomicU32,
     any_reexec: AtomicBool,
     canaries: MvCanaries,
-    delta_fold_count: AtomicU64,
     rogue_materialization_count: AtomicU64,
 }
 
@@ -490,7 +558,7 @@ impl MvMemory {
         let mut shards = Vec::with_capacity(NUM_SHARDS);
         for _ in 0..NUM_SHARDS {
             shards.push(AlignedShard {
-                inner: Mutex::new(ShardInner::new(
+                inner: SpinLock::new(ShardInner::new(
                     config.shard_key_capacity,
                     config.shard_entry_capacity,
                 )),
@@ -507,7 +575,6 @@ impl MvMemory {
             block_tx_count: AtomicU32::new(0),
             any_reexec: AtomicBool::new(false),
             canaries: config.canaries,
-            delta_fold_count: AtomicU64::new(0),
             rogue_materialization_count: AtomicU64::new(0),
         }
     }
@@ -538,10 +605,9 @@ impl MvMemory {
             self.tx_incarnations[i].store(0, Ordering::Release);
         }
         self.any_reexec.store(false, Ordering::Release);
-        self.delta_fold_count.store(0, Ordering::Relaxed);
         self.rogue_materialization_count.store(0, Ordering::Relaxed);
         for shard in &self.shards {
-            let mut guard = shard.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = shard.inner.lock();
             guard.reset();
         }
     }
@@ -571,10 +637,7 @@ impl MvMemory {
     /// Write an absolute value for (tx_idx, incarnation, key).
     pub fn write_value(&self, tx_idx: u32, incarnation: u32, key: StateKey, val: U256) -> bool {
         let shard_idx = shard_of(&key);
-        let mut guard = self.shards[shard_idx]
-            .inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.shards[shard_idx].inner.lock();
         guard.record_write(tx_idx, incarnation, key, MvWrite::Value(val), false)
     }
 
@@ -593,12 +656,9 @@ impl MvMemory {
         delta: i128,
         skip_entry: bool,
     ) -> bool {
-        self.delta_fold_count.fetch_add(1, Ordering::Relaxed);
         let shard_idx = shard_of(&key);
-        let mut guard = self.shards[shard_idx]
-            .inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.shards[shard_idx].inner.lock();
+        guard.delta_fold_count += 1;
         guard.record_write(
             tx_idx,
             incarnation,
@@ -618,10 +678,7 @@ impl MvMemory {
         floor: u128,
     ) -> bool {
         let shard_idx = shard_of(&key);
-        let mut guard = self.shards[shard_idx]
-            .inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.shards[shard_idx].inner.lock();
         guard.record_write(
             tx_idx,
             incarnation,
@@ -652,10 +709,7 @@ impl MvMemory {
     ) -> MvReadResult {
         let shard_idx = shard_of(&key);
         let hash = key_hash(&key);
-        let mut guard = self.shards[shard_idx]
-            .inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.shards[shard_idx].inner.lock();
 
         let Some(slot_idx) = guard.find_slot(&key, hash) else {
             return MvReadResult {
@@ -859,10 +913,7 @@ impl MvMemory {
     fn probe_origin(&self, tx_idx: u32, key: StateKey, deferred_fees: bool) -> MvReadOrigin {
         let shard_idx = shard_of(&key);
         let hash = key_hash(&key);
-        let guard = self.shards[shard_idx]
-            .inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let guard = self.shards[shard_idx].inner.lock();
 
         let Some(slot_idx) = guard.find_slot(&key, hash) else {
             return MvReadOrigin::Base;
@@ -989,10 +1040,7 @@ impl MvMemory {
     ) where
         F: Fn(&StateKey) -> U256,
     {
-        let mut guard = self.shards[shard_idx]
-            .inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.shards[shard_idx].inner.lock();
         let active_count = guard.active_keys_len;
 
         for i in 0..active_count {
@@ -1122,7 +1170,11 @@ impl MvMemory {
     /// Total DeltaAdd writes recorded since the last [MvMemory::reset].
     #[inline]
     pub fn delta_fold_count(&self) -> u64 {
-        self.delta_fold_count.load(Ordering::Relaxed)
+        let mut total = 0u64;
+        for shard in &self.shards {
+            total += shard.inner.lock().delta_fold_count;
+        }
+        total
     }
 
     /// Total rogue mid-block delta materializations since the last [MvMemory::reset].

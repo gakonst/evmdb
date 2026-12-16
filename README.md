@@ -48,7 +48,16 @@ Exact 11-shape `public-mix` distribution (72.4% cold bloat recipients, 79.8% col
 | **Rung 3** | `+ TIP 4` (Enforced Access Lists / Static DAG, 0 aborts) | `451,737 tx/s` | **`765,976 tx/s`** | **`621,681`** / `443,915 tx/s` | `1.03–1.12x` |
 | **Rung 4** | `+ TIP 3b` (Flat Binary BLAKE3) + `TIP 5` (State Expiry) | `460,958 tx/s` | **`818,464 tx/s`** | **`588,547`** / `416,634 tx/s` | `1.00–1.18x` |
 
-*(Remaining headroom to the `1.23M–3.13M TPS` 16C silicon roofline in `docs/LIMITS.md`: replacing per-block `std::thread::scope` thread spawns with a persistent pinned worker pool, overlapping `io_uring` WAL flush across blocks, and unprivileged `/dev/ng*` passthrough.)*
+### Persistent 16-Thread `WorkerPool` Update (`0` Hot-Path Allocs at `T=16`)
+
+Replaced per-block `std::thread::scope` spawns across `mvcc`, `ndb`, `r3`, and `engine` with a zero-dependency persistent 16-thread `WorkerPool` (`crates/primitives/src/pool.rs`, `0` allocations over 1,000 16-thread dispatches):
+- **Rung 0c (0 TIPs):** `190,947 tx/s` (`0` hot-path allocs at `T=16`)
+- **Rung 1 (+TIP1 EpochDrop):** `344,605 tx/s` (`0` hot-path allocs at `T=16`)
+- **Rung 2 (+TIP2 + TIP3a):** `367,747 tx/s` (`387,985 tx/s` piped real 2× NVMe cold, `0` hot-path allocs at `T=16`)
+- **Rung 3 (+TIP4 Static DAG):** `699,666 tx/s` (`719,851 tx/s` piped real 2× NVMe cold)
+- **Rung 4 (+TIP3b BLAKE3 + TIP5):** `666,575 tx/s` (`712,758 tx/s` piped real 2× NVMe cold)
+
+*(Remaining headroom to the `1.23M–3.13M TPS` 16C silicon roofline in `docs/LIMITS.md`: overlapping `io_uring` WAL flush across blocks and unprivileged `/dev/ng*` NVMe passthrough.)*
 
 ## Deterministic Simulation & 40/40 Planted Canaries
 

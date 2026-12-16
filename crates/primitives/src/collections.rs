@@ -75,11 +75,42 @@ impl<T> StaticVec<T> {
 
     #[inline]
     pub fn clear(&mut self) {
-        while self.len > 0 {
-            self.len -= 1;
-            // SAFETY: Element at self.len was initialized.
-            unsafe { self.buf[self.len].assume_init_drop() };
+        if core::mem::needs_drop::<T>() {
+            while self.len > 0 {
+                self.len -= 1;
+                // SAFETY: Element at self.len was initialized.
+                unsafe { self.buf[self.len].assume_init_drop() };
+            }
+        } else {
+            self.len = 0;
         }
+    }
+
+    #[inline]
+    pub fn extend_from_slice(&mut self, src: &[T]) -> core::result::Result<(), Refusal>
+    where
+        T: Copy,
+    {
+        let n = src.len();
+        if n == 0 {
+            return Ok(());
+        }
+        if self.len.saturating_add(n) > self.buf.len() {
+            return Err(Refusal::Full {
+                resource: self.name,
+                capacity: self.buf.len(),
+            });
+        }
+        // SAFETY: Both slices are valid for `n` elements and non-overlapping; `T: Copy`.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                src.as_ptr(),
+                self.buf.as_mut_ptr().add(self.len).cast::<T>(),
+                n,
+            );
+        }
+        self.len += n;
+        Ok(())
     }
 
     #[inline]

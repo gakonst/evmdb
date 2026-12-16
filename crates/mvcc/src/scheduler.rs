@@ -4,6 +4,7 @@ use core::cell::UnsafeCell;
 use core::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
+use tempodb_primitives::WorkerPool;
 use tempodb_primitives::checksum::mix64;
 use tempodb_primitives::fork::ForkPolicy;
 use tempodb_primitives::types::{Address, U256};
@@ -59,6 +60,8 @@ pub struct TxAccessHints {
     pub hint: TxHint,
     pub reads: [StateKey; MAX_HINT_KEYS],
     pub writes: [StateKey; MAX_HINT_KEYS],
+    /// Bitmask of declared write indices (`0..write_count`) that are commutative `DeltaAdd` writes.
+    pub delta_write_mask: u8,
 }
 
 impl TxAccessHints {
@@ -69,6 +72,7 @@ impl TxAccessHints {
             hint,
             reads: [StateKey::default(); MAX_HINT_KEYS],
             writes: [StateKey::default(); MAX_HINT_KEYS],
+            delta_write_mask: 0,
         }
     }
 
@@ -98,7 +102,15 @@ impl TxAccessHints {
             },
             reads: r_arr,
             writes: w_arr,
+            delta_write_mask: 0,
         }
+    }
+
+    /// Mark which declared write positions are commutative `DeltaAdd` writes.
+    #[inline]
+    pub const fn with_delta_mask(mut self, mask: u8) -> Self {
+        self.delta_write_mask = mask;
+        self
     }
 
     #[inline]
@@ -237,6 +249,8 @@ struct DagKeySlot {
     hash: u64,
     last_writer_wave: u32,
     has_writer: bool,
+    last_delta_wave: u32,
+    has_delta: bool,
     last_reader_wave: u32,
     has_reader: bool,
 }
@@ -298,6 +312,8 @@ impl DagKeyTable {
                     hash,
                     last_writer_wave: 0,
                     has_writer: false,
+                    last_delta_wave: 0,
+                    has_delta: false,
                     last_reader_wave: 0,
                     has_reader: false,
                 };
@@ -596,25 +612,33 @@ impl ConflictScheduler {
             self.dag_table.reset();
             let mut max_wave = 0usize;
 
+            let deferred_fees = policy.deferred_fees;
             for (pos, item) in hints[..n].iter().enumerate() {
                 let mut wave = 0u32;
 
                 for key in item.declared_reads() {
                     let h = key_hash(key);
-                    if let Some(slot) = self.dag_table.get(key, h)
-                        && slot.has_writer
-                    {
-                        wave = wave.max(slot.last_writer_wave.saturating_add(1));
+                    if let Some(slot) = self.dag_table.get(key, h) {
+                        if slot.has_writer {
+                            wave = wave.max(slot.last_writer_wave.saturating_add(1));
+                        }
+                        if slot.has_delta && !deferred_fees {
+                            wave = wave.max(slot.last_delta_wave.saturating_add(1));
+                        }
                     }
                 }
 
-                for key in item.declared_writes() {
+                for (w_i, key) in item.declared_writes().iter().enumerate() {
+                    let is_delta = (item.delta_write_mask & (1u8 << w_i)) != 0;
                     let h = key_hash(key);
                     if let Some(slot) = self.dag_table.get(key, h) {
                         if slot.has_writer {
                             wave = wave.max(slot.last_writer_wave.saturating_add(1));
                         }
-                        if slot.has_reader {
+                        if !is_delta && slot.has_delta {
+                            wave = wave.max(slot.last_delta_wave.saturating_add(1));
+                        }
+                        if slot.has_reader && (!is_delta || !deferred_fees) {
                             wave = wave.max(slot.last_reader_wave.saturating_add(1));
                         }
                     }
@@ -638,11 +662,21 @@ impl ConflictScheduler {
                         slot.has_reader = true;
                     }
                 }
-                for &key in item.declared_writes() {
+                for (w_i, &key) in item.declared_writes().iter().enumerate() {
+                    let is_delta = (item.delta_write_mask & (1u8 << w_i)) != 0;
                     let h = key_hash(&key);
                     if let Some(slot) = self.dag_table.get_or_insert_mut(key, h) {
-                        slot.last_writer_wave = wave;
-                        slot.has_writer = true;
+                        if is_delta {
+                            if !slot.has_delta || wave > slot.last_delta_wave {
+                                slot.last_delta_wave = wave;
+                                slot.has_delta = true;
+                            }
+                        } else {
+                            if !slot.has_writer || wave > slot.last_writer_wave {
+                                slot.last_writer_wave = wave;
+                                slot.has_writer = true;
+                            }
+                        }
                     }
                 }
             }
@@ -717,6 +751,58 @@ impl ConflictScheduler {
         base_reader: B,
         policy: &ForkPolicy,
         threads: usize,
+        exec_fn: F,
+        out_writes: &mut Vec<(StateKey, U256)>,
+    ) -> BlockExecReport
+    where
+        B: Fn(&StateKey) -> U256 + Sync,
+        F: Fn(&TxAccessHints, &mut TxContext<'_, B>) + Sync,
+    {
+        self.execute_block_parallel_inner(
+            txs,
+            base_reader,
+            policy,
+            threads,
+            None,
+            exec_fn,
+            out_writes,
+        )
+    }
+
+    /// Execute a block of transactions in parallel using a persistent [WorkerPool]
+    /// (zero OS thread spawns and zero hot-path heap allocations).
+    pub fn execute_block_parallel_into_with_pool<B, F>(
+        &mut self,
+        txs: &[TxAccessHints],
+        base_reader: B,
+        policy: &ForkPolicy,
+        pool: &WorkerPool,
+        exec_fn: F,
+        out_writes: &mut Vec<(StateKey, U256)>,
+    ) -> BlockExecReport
+    where
+        B: Fn(&StateKey) -> U256 + Sync,
+        F: Fn(&TxAccessHints, &mut TxContext<'_, B>) + Sync,
+    {
+        self.execute_block_parallel_inner(
+            txs,
+            base_reader,
+            policy,
+            pool.num_threads(),
+            Some(pool),
+            exec_fn,
+            out_writes,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_block_parallel_inner<B, F>(
+        &mut self,
+        txs: &[TxAccessHints],
+        base_reader: B,
+        policy: &ForkPolicy,
+        threads: usize,
+        pool: Option<&WorkerPool>,
         exec_fn: F,
         out_writes: &mut Vec<(StateKey, U256)>,
     ) -> BlockExecReport
@@ -856,7 +942,9 @@ impl ConflictScheduler {
                                 }
                             }
                         }
-                        if wave_idx + 1 < num_waves
+                        let need_barrier = wave_idx + 1 < num_waves
+                            && (wlen >= 32 || waves[wave_idx + 1].len() >= 32);
+                        if need_barrier
                             && !barrier_ref.wait(|| cursor_ref.store(0, Ordering::Relaxed))
                         {
                             break;
@@ -865,12 +953,16 @@ impl ConflictScheduler {
                     guard.disarm();
                 };
 
-                std::thread::scope(|s| {
-                    for worker_id in 1..worker_count {
-                        s.spawn(move || run_worker(worker_id));
-                    }
-                    run_worker(0);
-                });
+                if let Some(pool) = pool {
+                    pool.execute_n(worker_count, |worker_id, _| run_worker(worker_id));
+                } else {
+                    std::thread::scope(|s| {
+                        for worker_id in 1..worker_count {
+                            s.spawn(move || run_worker(worker_id));
+                        }
+                        run_worker(0);
+                    });
+                }
             }
 
             self.mv.finalize_writes(&base_reader, out_writes);
@@ -1021,35 +1113,47 @@ impl ConflictScheduler {
                 }
             };
 
-            std::thread::scope(|s| {
-                for worker_id in 1..num_workers {
-                    s.spawn(move || {
-                        let guard = BarrierCancelGuard::new(barrier_ref);
-                        run_phase1(worker_id);
-                        if !barrier_ref.wait(|| val_cursor_ref.store(0, Ordering::Relaxed)) {
-                            guard.disarm();
-                            return;
-                        }
-                        loop {
-                            run_validate();
-                            if !barrier_ref.wait(|| {}) {
-                                break;
-                            }
-                            if !barrier_ref.wait(|| {}) {
-                                break;
-                            }
-                            if done_ref.load(Ordering::Acquire) {
-                                break;
-                            }
-                        }
+            struct Worker0Queue(*mut Vec<u32>);
+            // SAFETY: Accessed exclusively by worker_id == 0 between barriers.
+            unsafe impl Sync for Worker0Queue {}
+            impl Worker0Queue {
+                #[inline]
+                fn ptr(&self) -> *mut Vec<u32> {
+                    self.0
+                }
+            }
+            let reexec_ptr = Worker0Queue(core::ptr::from_mut(reexec_queue));
+
+            let run_stm_worker = |worker_id: usize| {
+                if worker_id != 0 {
+                    let guard = BarrierCancelGuard::new(barrier_ref);
+                    run_phase1(worker_id);
+                    if !barrier_ref.wait(|| val_cursor_ref.store(0, Ordering::Relaxed)) {
                         guard.disarm();
-                    });
+                        return;
+                    }
+                    loop {
+                        run_validate();
+                        if !barrier_ref.wait(|| {}) {
+                            break;
+                        }
+                        if !barrier_ref.wait(|| {}) {
+                            break;
+                        }
+                        if done_ref.load(Ordering::Acquire) {
+                            break;
+                        }
+                    }
+                    guard.disarm();
+                    return;
                 }
 
                 // Main thread runs as worker 0 and coordinates re-execution between barriers.
                 let guard = BarrierCancelGuard::new(barrier_ref);
                 run_phase1(0);
                 if barrier_ref.wait(|| val_cursor_ref.store(0, Ordering::Relaxed)) {
+                    // SAFETY: Only worker_id == 0 ever accesses `reexec_ptr`.
+                    let rq = unsafe { &mut *reexec_ptr.ptr() };
                     let mut round = 0usize;
                     loop {
                         run_validate();
@@ -1058,18 +1162,18 @@ impl ConflictScheduler {
                         }
 
                         let cur_val_from = validate_from_ref.load(Ordering::Relaxed);
-                        reexec_queue.clear();
+                        rq.clear();
                         for pos in cur_val_from..n {
                             if tx_status[pos].load(Ordering::Acquire) == STATUS_NEEDS_REEXEC {
-                                reexec_queue.push(pos as u32);
+                                rq.push(pos as u32);
                             }
                         }
 
-                        if reexec_queue.is_empty() {
+                        if rq.is_empty() {
                             done_ref.store(true, Ordering::Release);
                         } else {
-                            let first_failed = reexec_queue[0] as usize;
-                            let high_contention = reexec_queue.len() > n / 8 || round >= 2;
+                            let first_failed = rq[0] as usize;
+                            let high_contention = rq.len() > n / 8 || round >= 2;
 
                             if high_contention {
                                 let mut sweep_aborts = 0u64;
@@ -1112,16 +1216,16 @@ impl ConflictScheduler {
                                 }
                                 done_ref.store(true, Ordering::Release);
                             } else {
-                                let count = reexec_queue.len() as u64;
+                                let count = rq.len() as u64;
                                 aborts_ref.fetch_add(count, Ordering::Relaxed);
                                 reexecs_ref.fetch_add(count, Ordering::Relaxed);
-                                for &pos_u32 in reexec_queue.iter() {
+                                for &pos_u32 in rq.iter() {
                                     let pos = pos_u32 as usize;
                                     let next_inc =
                                         tx_incarnations[pos].fetch_add(1, Ordering::AcqRel) + 1;
                                     mv.begin_incarnation(pos_u32, next_inc);
                                 }
-                                for &pos_u32 in reexec_queue.iter() {
+                                for &pos_u32 in rq.iter() {
                                     let pos = pos_u32 as usize;
                                     let inc = tx_incarnations[pos].load(Ordering::Acquire);
                                     // SAFETY: Worker 0 has exclusive access between Barrier 2 and Barrier 3.
@@ -1158,7 +1262,18 @@ impl ConflictScheduler {
                     }
                 }
                 guard.disarm();
-            });
+            };
+
+            if let Some(pool) = pool {
+                pool.execute_n(num_workers, |worker_id, _| run_stm_worker(worker_id));
+            } else {
+                std::thread::scope(|s| {
+                    for worker_id in 1..num_workers {
+                        s.spawn(move || run_stm_worker(worker_id));
+                    }
+                    run_stm_worker(0);
+                });
+            }
         }
 
         self.mv.finalize_writes(&base_reader, out_writes);

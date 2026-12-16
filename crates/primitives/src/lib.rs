@@ -7,6 +7,7 @@ pub mod collections;
 pub mod error;
 pub mod fork;
 pub mod keccak;
+pub mod pool;
 pub mod prng;
 pub mod rlp;
 pub mod types;
@@ -21,6 +22,7 @@ pub use collections::{StaticBitSet, StaticRing, StaticSlab, StaticVec};
 pub use error::{Error, Refusal, Result};
 pub use fork::{CommitmentMode, ForkPolicy, NonceMode};
 pub use keccak::{KeccakHasher, keccak256, keccak256_x4, keccak256_x8};
+pub use pool::WorkerPool;
 pub use prng::{Prng, ZipfSampler};
 pub use rlp::RlpBuf;
 pub use types::{

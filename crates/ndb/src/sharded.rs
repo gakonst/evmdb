@@ -1,6 +1,6 @@
 use tempodb_primitives::{
-    Error, ForkPolicy, H256, NonceMode, Refusal, Result, SlotKey, StaticVec, U256, crc32c_update,
-    fast_hash64, keccak256,
+    Error, ForkPolicy, H256, NonceMode, Refusal, Result, SlotKey, StaticVec, U256, WorkerPool,
+    crc32c_update, fast_hash64, keccak256,
 };
 use tempodb_wal::NdbSlotWrite;
 
@@ -859,6 +859,38 @@ impl ShardedNonceDb {
         mpt_writes: &mut StaticVec<NdbSlotWrite>,
         threads: usize,
     ) -> Result<BlockNonceStats> {
+        self.process_block_inner(now, txs, outcomes, mpt_writes, threads, None)
+    }
+
+    /// Process a block of expiring-nonce transactions using a persistent [WorkerPool]
+    /// (zero OS thread spawns and zero hot-path heap allocations).
+    pub fn process_block_with_pool(
+        &mut self,
+        now: u64,
+        txs: &[ExpiringNonceTx],
+        outcomes: &mut [NonceCheckOutcome],
+        mpt_writes: &mut StaticVec<NdbSlotWrite>,
+        pool: &WorkerPool,
+    ) -> Result<BlockNonceStats> {
+        self.process_block_inner(
+            now,
+            txs,
+            outcomes,
+            mpt_writes,
+            pool.num_threads(),
+            Some(pool),
+        )
+    }
+
+    fn process_block_inner(
+        &mut self,
+        now: u64,
+        txs: &[ExpiringNonceTx],
+        outcomes: &mut [NonceCheckOutcome],
+        mpt_writes: &mut StaticVec<NdbSlotWrite>,
+        threads: usize,
+        pool: Option<&WorkerPool>,
+    ) -> Result<BlockNonceStats> {
         if txs.len() > self.config.max_block_txs {
             return Err(Error::Refusal(Refusal::Full {
                 resource: "sharded_ndb_block_txs",
@@ -873,9 +905,9 @@ impl ShardedNonceDb {
 
         match self.policy.nonce_mode {
             NonceMode::T11Ring => {
-                self.process_t11_ring(now, txs, outcomes, mpt_writes, worker_count)
+                self.process_t11_ring(now, txs, outcomes, mpt_writes, worker_count, pool)
             }
-            NonceMode::EpochDrop => self.process_epoch_drop(now, txs, outcomes, worker_count),
+            NonceMode::EpochDrop => self.process_epoch_drop(now, txs, outcomes, worker_count, pool),
         }
     }
 
@@ -896,6 +928,7 @@ impl ShardedNonceDb {
         outcomes: &mut [NonceCheckOutcome],
         mpt_writes: &mut StaticVec<NdbSlotWrite>,
         worker_count: usize,
+        pool: Option<&WorkerPool>,
     ) -> Result<BlockNonceStats> {
         self.scatter_to_shards(txs);
 
@@ -916,6 +949,43 @@ impl ShardedNonceDb {
                     &mut self.shard_phase1_out[s],
                 );
             }
+        } else if let Some(pool) = pool {
+            struct SyncPtr<T>(*mut T);
+            // SAFETY: Workers access strictly disjoint shard indices.
+            unsafe impl<T: Send> Sync for SyncPtr<T> {}
+            impl<T> SyncPtr<T> {
+                #[inline]
+                fn ptr(&self) -> *mut T {
+                    self.0
+                }
+            }
+
+            let seen_ref = &self.seen_shards;
+            let indices_ref = &self.shard_tx_indices;
+            let intra_ptr = SyncPtr(self.intra_block_sets.as_mut_ptr());
+            let out_ptr = SyncPtr(self.shard_phase1_out.as_mut_ptr());
+
+            pool.execute_n(worker_count, |w, nw| {
+                let chunk = NDB_SHARDS.div_ceil(nw);
+                let base = w * chunk;
+                let end = (base + chunk).min(NDB_SHARDS);
+                for s in base..end {
+                    // SAFETY: `s` is unique to worker `w` and within `0..NDB_SHARDS`.
+                    let intra = unsafe { &mut *intra_ptr.ptr().add(s) };
+                    // SAFETY: `s` is unique to worker `w` and within `0..NDB_SHARDS`.
+                    let out = unsafe { &mut *out_ptr.ptr().add(s) };
+                    run_t11_phase1_shard(
+                        now,
+                        max_expiry,
+                        skip_replay,
+                        txs,
+                        &seen_ref[s],
+                        &indices_ref[s],
+                        intra,
+                        out,
+                    );
+                }
+            });
         } else {
             let seen_ref = &self.seen_shards;
             let indices_ref = &self.shard_tx_indices;
@@ -1091,6 +1161,7 @@ impl ShardedNonceDb {
         txs: &[ExpiringNonceTx],
         outcomes: &mut [NonceCheckOutcome],
         worker_count: usize,
+        pool: Option<&WorkerPool>,
     ) -> Result<BlockNonceStats> {
         self.scatter_to_shards(txs);
 
@@ -1116,6 +1187,45 @@ impl ShardedNonceDb {
                     &mut self.shard_outcomes_out[s],
                 );
             }
+        } else if let Some(pool) = pool {
+            struct SyncPtr<T>(*mut T);
+            // SAFETY: Workers access strictly disjoint shard indices.
+            unsafe impl<T: Send> Sync for SyncPtr<T> {}
+            impl<T> SyncPtr<T> {
+                #[inline]
+                fn ptr(&self) -> *mut T {
+                    self.0
+                }
+            }
+
+            let indices_ref = &self.shard_tx_indices;
+            let banks_ptr = SyncPtr(self.epoch_shards.as_mut_ptr());
+            let out_ptr = SyncPtr(self.shard_outcomes_out.as_mut_ptr());
+            let stats_ptr = SyncPtr(shard_stats.as_mut_ptr());
+
+            pool.execute_n(worker_count, |w, nw| {
+                let chunk = NDB_SHARDS.div_ceil(nw);
+                let base = w * chunk;
+                let end = (base + chunk).min(NDB_SHARDS);
+                for (s, shard_indices) in indices_ref.iter().enumerate().take(end).skip(base) {
+                    // SAFETY: `s` is unique to worker `w` and within `0..NDB_SHARDS`.
+                    let bank = unsafe { &mut *banks_ptr.ptr().add(s) };
+                    // SAFETY: `s` is unique to worker `w` and within `0..NDB_SHARDS`.
+                    let out = unsafe { &mut *out_ptr.ptr().add(s) };
+                    // SAFETY: `s` is unique to worker `w` and within `0..NDB_SHARDS`.
+                    let st = unsafe { &mut *stats_ptr.ptr().add(s) };
+                    *st = run_epoch_drop_shard(
+                        now,
+                        drop_cutoff,
+                        max_expiry,
+                        skip_replay,
+                        txs,
+                        shard_indices,
+                        bank,
+                        out,
+                    );
+                }
+            });
         } else {
             let indices_ref = &self.shard_tx_indices;
             let banks_mut = &mut self.epoch_shards;

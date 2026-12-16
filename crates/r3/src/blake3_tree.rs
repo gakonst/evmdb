@@ -9,8 +9,8 @@
 use std::collections::BTreeMap;
 
 use tempodb_primitives::{
-    Error, H256, Result, StaticBitSet, StaticSlab, StaticVec, blake3_hash_64, blake3_hash_64_x8,
-    blake3_hash_64_x16, blake3_hash_leaf,
+    Error, H256, Result, StaticBitSet, StaticSlab, StaticVec, WorkerPool, blake3_hash_64,
+    blake3_hash_64_x8, blake3_hash_64_x16, blake3_hash_leaf,
 };
 
 use crate::trie::LeafVal;
@@ -769,6 +769,167 @@ impl FlatBinaryBlake3Committer {
             r?;
         }
         Ok(())
+    }
+
+    /// Upsert pre-sharded batches across all 16 shards using a persistent [WorkerPool]
+    /// (zero OS thread spawns and zero hot-path heap allocations).
+    pub fn upsert_sharded_with_pool(
+        &mut self,
+        shard_batches: &[Vec<(H256, LeafVal)>; NUM_SHARDS],
+        pool: &WorkerPool,
+    ) -> Result<()> {
+        let non_empty = shard_batches.iter().filter(|b| !b.is_empty()).count();
+        if non_empty == 0 {
+            return Ok(());
+        }
+        if non_empty == 1 || pool.num_threads() <= 1 {
+            for (s, batch) in shard_batches.iter().enumerate() {
+                if batch.is_empty() {
+                    continue;
+                }
+                let shard = &mut self.shards[s];
+                for &(key, val) in batch {
+                    if (key.0[0] >> 4) as usize != s {
+                        return Err(Error::InvalidInput(
+                            "blake3 upsert_sharded_with_pool key routed to wrong shard",
+                        ));
+                    }
+                    let leaf_hash = if val.is_empty() {
+                        H256::ZERO
+                    } else {
+                        blake3_hash_leaf(&key, val.as_slice())
+                    };
+                    shard.upsert_with_hash(&key, val, leaf_hash)?;
+                }
+            }
+            return Ok(());
+        }
+
+        struct SyncPtr<T>(*mut T);
+        // SAFETY: Workers access strictly disjoint shard indices.
+        unsafe impl<T: Send> Sync for SyncPtr<T> {}
+        impl<T> SyncPtr<T> {
+            #[inline]
+            fn ptr(&self) -> *mut T {
+                self.0
+            }
+        }
+
+        let mut results: [Result<()>; NUM_SHARDS] = core::array::from_fn(|_| Ok(()));
+        let shards_ptr = SyncPtr(self.shards.as_mut_ptr());
+        let res_ptr = SyncPtr(results.as_mut_ptr());
+
+        pool.execute_n(NUM_SHARDS, |w, nw| {
+            let chunk = NUM_SHARDS.div_ceil(nw);
+            let base = w * chunk;
+            let end = (base + chunk).min(NUM_SHARDS);
+            for (s, batch) in shard_batches.iter().enumerate().take(end).skip(base) {
+                if batch.is_empty() {
+                    continue;
+                }
+                // SAFETY: `s` is unique to this worker `w` and within `0..NUM_SHARDS`.
+                let shard = unsafe { &mut *shards_ptr.ptr().add(s) };
+                // SAFETY: `s` is unique to this worker `w` and within `0..NUM_SHARDS`.
+                let res = unsafe { &mut *res_ptr.ptr().add(s) };
+                for &(key, val) in batch {
+                    if (key.0[0] >> 4) as usize != s {
+                        *res = Err(Error::InvalidInput(
+                            "blake3 upsert_sharded_with_pool key routed to wrong shard",
+                        ));
+                        break;
+                    }
+                    let leaf_hash = if val.is_empty() {
+                        H256::ZERO
+                    } else {
+                        blake3_hash_leaf(&key, val.as_slice())
+                    };
+                    if let Err(e) = shard.upsert_with_hash(&key, val, leaf_hash) {
+                        *res = Err(e);
+                        break;
+                    }
+                }
+            }
+        });
+        for r in results {
+            r?;
+        }
+        Ok(())
+    }
+
+    /// Rehashes only dirty buckets and their ancestor paths using a persistent [WorkerPool]
+    /// (zero OS thread spawns and zero hot-path heap allocations).
+    pub fn compute_root_with_pool(&mut self, pool: &WorkerPool) -> Result<H256> {
+        let any_dirty = self.shards.iter().any(|s| s.is_dirty());
+        if !any_dirty {
+            return Ok(self.cached_root);
+        }
+
+        let worker_count = pool.num_threads().clamp(1, NUM_SHARDS);
+        if worker_count > 1 {
+            struct SyncPtr<T>(*mut T);
+            // SAFETY: Workers access strictly disjoint shard indices.
+            unsafe impl<T: Send> Sync for SyncPtr<T> {}
+            impl<T> SyncPtr<T> {
+                #[inline]
+                fn ptr(&self) -> *mut T {
+                    self.0
+                }
+            }
+
+            let mut results: [Result<()>; NUM_SHARDS] = core::array::from_fn(|_| Ok(()));
+            let shards_ptr = SyncPtr(self.shards.as_mut_ptr());
+            let res_ptr = SyncPtr(results.as_mut_ptr());
+
+            pool.execute_n(worker_count, |w, nw| {
+                let chunk = NUM_SHARDS.div_ceil(nw);
+                let base = w * chunk;
+                let end = (base + chunk).min(NUM_SHARDS);
+                for s in base..end {
+                    // SAFETY: `s` is unique to this worker `w` and within `0..NUM_SHARDS`.
+                    let shard = unsafe { &mut *shards_ptr.ptr().add(s) };
+                    // SAFETY: `s` is unique to this worker `w` and within `0..NUM_SHARDS`.
+                    let res = unsafe { &mut *res_ptr.ptr().add(s) };
+                    *res = shard.compute_root().map(|_| ());
+                }
+            });
+            for r in results {
+                r?;
+            }
+        } else {
+            for s in &mut self.shards {
+                let _ = s.compute_root()?;
+            }
+        }
+
+        if self.canaries.skip_parent_rehash {
+            return Ok(self.cached_root);
+        }
+
+        let blocks8 = [
+            pack_pair(&self.shards[0].root(), &self.shards[1].root()),
+            pack_pair(&self.shards[2].root(), &self.shards[3].root()),
+            pack_pair(&self.shards[4].root(), &self.shards[5].root()),
+            pack_pair(&self.shards[6].root(), &self.shards[7].root()),
+            pack_pair(&self.shards[8].root(), &self.shards[9].root()),
+            pack_pair(&self.shards[10].root(), &self.shards[11].root()),
+            pack_pair(&self.shards[12].root(), &self.shards[13].root()),
+            pack_pair(&self.shards[14].root(), &self.shards[15].root()),
+        ];
+        let l3 = blake3_hash_64_x8(&blocks8);
+        self.top_stats.simd_x8_batches += 1;
+        self.top_stats.hashes_computed += 8;
+
+        let l2_0 = blake3_hash_64(&l3[0], &l3[1]);
+        let l2_1 = blake3_hash_64(&l3[2], &l3[3]);
+        let l2_2 = blake3_hash_64(&l3[4], &l3[5]);
+        let l2_3 = blake3_hash_64(&l3[6], &l3[7]);
+        let l1_0 = blake3_hash_64(&l2_0, &l2_1);
+        let l1_1 = blake3_hash_64(&l2_2, &l2_3);
+        let root = blake3_hash_64(&l1_0, &l1_1);
+        self.top_stats.hashes_computed += 7;
+
+        self.cached_root = root;
+        Ok(root)
     }
 
     /// Rehashes only dirty buckets and their ancestor paths across `1..=16` threads.

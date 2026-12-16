@@ -1,6 +1,6 @@
 use tempodb_primitives::{
-    EMPTY_ROOT_HASH, Epoch, Error, H256, Refusal, Result, RlpBuf, StaticSlab, StaticVec, keccak256,
-    keccak256_x8,
+    EMPTY_ROOT_HASH, Epoch, Error, H256, Refusal, Result, RlpBuf, StaticSlab, StaticVec,
+    WorkerPool, keccak256, keccak256_x8,
 };
 
 use crate::hp::{NibblePath, common_prefix_len, encode_hp};
@@ -1457,6 +1457,140 @@ impl ParallelR3 {
         Ok(())
     }
 
+    /// Upsert pre-sharded batches across all 16 shards using a persistent [WorkerPool]
+    /// (zero OS thread spawns and zero hot-path heap allocations).
+    pub fn upsert_sharded_with_pool(
+        &mut self,
+        shard_batches: &[Vec<(H256, LeafVal)>; 16],
+        epoch: u64,
+        pool: &WorkerPool,
+    ) -> Result<()> {
+        let non_empty = shard_batches.iter().filter(|b| !b.is_empty()).count();
+        if non_empty == 0 {
+            return Ok(());
+        }
+        if non_empty == 1 || pool.num_threads() <= 1 {
+            let mut reveal = NoopReveal;
+            for (s, batch) in shard_batches.iter().enumerate() {
+                if batch.is_empty() {
+                    continue;
+                }
+                let shard = &mut self.shards[s];
+                for &(key, val) in batch {
+                    if (key.0[0] >> 4) as usize != s {
+                        return Err(Error::InvalidInput(
+                            "r3 upsert_sharded_with_pool key routed to wrong shard",
+                        ));
+                    }
+                    shard.upsert(&key, val, 1, epoch, &mut reveal)?;
+                }
+            }
+            return Ok(());
+        }
+
+        struct SyncPtr<T>(*mut T);
+        // SAFETY: Workers access strictly disjoint shard indices.
+        unsafe impl<T: Send> Sync for SyncPtr<T> {}
+        impl<T> SyncPtr<T> {
+            #[inline]
+            fn ptr(&self) -> *mut T {
+                self.0
+            }
+        }
+
+        let mut results: [Result<()>; 16] = core::array::from_fn(|_| Ok(()));
+        let shards_ptr = SyncPtr(self.shards.as_mut_ptr());
+        let res_ptr = SyncPtr(results.as_mut_ptr());
+
+        pool.execute_n(16, |w, nw| {
+            let chunk = 16usize.div_ceil(nw);
+            let base = w * chunk;
+            let end = (base + chunk).min(16);
+            let mut reveal = NoopReveal;
+            for (s, batch) in shard_batches.iter().enumerate().take(end).skip(base) {
+                if batch.is_empty() {
+                    continue;
+                }
+                // SAFETY: `s` is unique to this worker `w` and within `0..16`.
+                let shard = unsafe { &mut *shards_ptr.ptr().add(s) };
+                // SAFETY: `s` is unique to this worker `w` and within `0..16`.
+                let res = unsafe { &mut *res_ptr.ptr().add(s) };
+                for &(key, val) in batch {
+                    if (key.0[0] >> 4) as usize != s {
+                        *res = Err(Error::InvalidInput(
+                            "r3 upsert_sharded_with_pool key routed to wrong shard",
+                        ));
+                        break;
+                    }
+                    if let Err(e) = shard.upsert(&key, val, 1, epoch, &mut reveal) {
+                        *res = Err(e);
+                        break;
+                    }
+                }
+            }
+        });
+        for r in results {
+            r?;
+        }
+        Ok(())
+    }
+
+    pub fn compute_root_with_pool(&mut self, pool: &WorkerPool) -> Result<H256> {
+        let mut non_empty = 0usize;
+        let mut sole_nib = 0usize;
+        for (i, s) in self.shards.iter().enumerate() {
+            if !s.is_empty() {
+                non_empty += 1;
+                sole_nib = i;
+            }
+        }
+        if non_empty == 0 {
+            return Ok(EMPTY_ROOT_HASH);
+        }
+        if non_empty == 1 {
+            return self.shards[sole_nib].compute_root_with_leading_nibble(sole_nib as u8);
+        }
+
+        let worker_count = pool.num_threads().clamp(1, 16);
+        if worker_count > 1 {
+            struct SyncPtr<T>(*mut T);
+            // SAFETY: Workers access strictly disjoint shard indices.
+            unsafe impl<T: Send> Sync for SyncPtr<T> {}
+            impl<T> SyncPtr<T> {
+                #[inline]
+                fn ptr(&self) -> *mut T {
+                    self.0
+                }
+            }
+
+            let mut results: [Result<()>; 16] = core::array::from_fn(|_| Ok(()));
+            let shards_ptr = SyncPtr(self.shards.as_mut_ptr());
+            let res_ptr = SyncPtr(results.as_mut_ptr());
+
+            pool.execute_n(worker_count, |w, nw| {
+                let chunk = 16usize.div_ceil(nw);
+                let base = w * chunk;
+                let end = (base + chunk).min(16);
+                for s in base..end {
+                    // SAFETY: `s` is unique to this worker `w` and within `0..16`.
+                    let shard = unsafe { &mut *shards_ptr.ptr().add(s) };
+                    // SAFETY: `s` is unique to this worker `w` and within `0..16`.
+                    let res = unsafe { &mut *res_ptr.ptr().add(s) };
+                    *res = shard.compute_root().map(|_| ());
+                }
+            });
+            for r in results {
+                r?;
+            }
+        } else {
+            for s in &mut self.shards {
+                let _ = s.compute_root()?;
+            }
+        }
+
+        self.combine_shard_roots()
+    }
+
     pub fn compute_root(&mut self, threads: usize) -> Result<H256> {
         let mut non_empty = 0usize;
         let mut sole_nib = 0usize;
@@ -1511,6 +1645,10 @@ impl ParallelR3 {
             }
         }
 
+        self.combine_shard_roots()
+    }
+
+    fn combine_shard_roots(&self) -> Result<H256> {
         let mut payload = RlpBuf::<640>::new();
         for s in &self.shards {
             match s.root_ref() {
