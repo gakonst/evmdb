@@ -284,3 +284,52 @@ impl IoEngine for SimIo {
         self.stats
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempodb_primitives::{PAGE_SIZE, SUBPAGE_SIZE};
+
+    #[test]
+    fn sim_io_subpage_512b_and_page_reads() {
+        let mut io = SimIo::new(42, 16, PAGE_SIZE, FaultConfig::default()).expect("SimIo::new");
+        io.create_file(FileId::DATA, 16 * PAGE_SIZE)
+            .expect("create_file");
+
+        {
+            let page = io.buf_mut(0);
+            for sector in 0..8usize {
+                let start = sector * SUBPAGE_SIZE;
+                page[start..start + SUBPAGE_SIZE].fill(0x10 + sector as u8);
+            }
+        }
+        io.write_sync(FileId::DATA, 8192, PAGE_SIZE as u32, 0)
+            .expect("write_sync");
+        io.sync_file(FileId::DATA).expect("sync_file");
+
+        let ops = [
+            IoOp::read_subpage(1, FileId::DATA, 8192, 1),
+            IoOp::read_subpage(2, FileId::DATA, 8192 + 3 * 512, 2),
+            IoOp::read_subpage(3, FileId::DATA, 8192 + 7 * 512, 3),
+            IoOp::read(4, FileId::DATA, 8192, PAGE_SIZE as u32, 4),
+        ];
+        let mut cqes = [Completion { id: 0, res: 0 }; 4];
+        let n = io
+            .submit_and_wait(&ops, &mut cqes)
+            .expect("submit_and_wait");
+        assert_eq!(n, 4);
+        assert_eq!(cqes[0].res, SUBPAGE_SIZE as i32);
+        assert_eq!(cqes[1].res, SUBPAGE_SIZE as i32);
+        assert_eq!(cqes[2].res, SUBPAGE_SIZE as i32);
+        assert_eq!(cqes[3].res, PAGE_SIZE as i32);
+
+        assert!(io.buf(1)[..SUBPAGE_SIZE].iter().all(|&b| b == 0x10));
+        assert!(io.buf(2)[..SUBPAGE_SIZE].iter().all(|&b| b == 0x13));
+        assert!(io.buf(3)[..SUBPAGE_SIZE].iter().all(|&b| b == 0x17));
+        assert!(
+            io.buf(4)[2 * SUBPAGE_SIZE..3 * SUBPAGE_SIZE]
+                .iter()
+                .all(|&b| b == 0x12)
+        );
+    }
+}

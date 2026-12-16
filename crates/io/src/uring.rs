@@ -643,6 +643,10 @@ impl IoEngine for UringIo {
 
                 match op.kind {
                     IoOpKind::Read => {
+                        assert!(
+                            (op.len as usize) <= self.pool.slot_size(),
+                            "UringIo read len exceeds fixed buffer slot size"
+                        );
                         sqe.opcode = if self.buffers_registered {
                             IORING_OP_READ_FIXED
                         } else {
@@ -656,6 +660,10 @@ impl IoEngine for UringIo {
                         self.stats.read_bytes += op.len as u64;
                     }
                     IoOpKind::Write => {
+                        assert!(
+                            (op.len as usize) <= self.pool.slot_size(),
+                            "UringIo write len exceeds fixed buffer slot size"
+                        );
                         sqe.opcode = if self.buffers_registered {
                             IORING_OP_WRITE_FIXED
                         } else {
@@ -905,6 +913,69 @@ mod tests {
         for i in 0..4u16 {
             assert!(io.buf(4 + i).iter().all(|&b| b == (i as u8) + 0xA1));
         }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn uring_odirect_subpage_512b_and_page_reads() {
+        use tempodb_primitives::SUBPAGE_SIZE;
+
+        let path = std::env::temp_dir().join(format!(
+            "tempodb_uring_subpage_test_{}.dat",
+            std::process::id()
+        ));
+        let mut io = UringIo::new(UringConfig {
+            sq_entries: 64,
+            buf_count: 16,
+            buf_size: PAGE_SIZE,
+            o_direct: true,
+            register_buffers: true,
+            register_files: true,
+        })
+        .expect("UringIo::new failed");
+
+        io.open_file(FileId::DATA, &path, 64 * 1024, true, false)
+            .expect("open_file failed");
+
+        {
+            let page = io.buf_mut(0);
+            for sector in 0..8usize {
+                let start = sector * SUBPAGE_SIZE;
+                page[start..start + SUBPAGE_SIZE].fill(0x70 + sector as u8);
+            }
+        }
+        io.write_sync(FileId::DATA, 4096, PAGE_SIZE as u32, 0)
+            .expect("write_sync page failed");
+        io.sync_file(FileId::DATA).expect("sync_file failed");
+
+        let ops = [
+            IoOp::read_subpage(100, FileId::DATA, 4096, 1),
+            IoOp::read_subpage(101, FileId::DATA, 4096 + 2 * 512, 2),
+            IoOp::read_subpage(102, FileId::DATA, 4096 + 7 * 512, 3),
+            IoOp::read(103, FileId::DATA, 4096, PAGE_SIZE as u32, 4),
+        ];
+        let mut cqes = [Completion { id: 0, res: 0 }; 4];
+        let n = io
+            .submit_and_wait(&ops, &mut cqes)
+            .expect("subpage read batch failed");
+        assert_eq!(n, 4);
+        for c in &cqes {
+            match c.id {
+                100..=102 => assert_eq!(c.res, SUBPAGE_SIZE as i32),
+                103 => assert_eq!(c.res, PAGE_SIZE as i32),
+                _ => unreachable!("unexpected op id"),
+            }
+        }
+
+        assert!(io.buf(1)[..SUBPAGE_SIZE].iter().all(|&b| b == 0x70));
+        assert!(io.buf(2)[..SUBPAGE_SIZE].iter().all(|&b| b == 0x72));
+        assert!(io.buf(3)[..SUBPAGE_SIZE].iter().all(|&b| b == 0x77));
+        assert!(
+            io.buf(4)[5 * SUBPAGE_SIZE..6 * SUBPAGE_SIZE]
+                .iter()
+                .all(|&b| b == 0x75)
+        );
+
         let _ = std::fs::remove_file(&path);
     }
 }

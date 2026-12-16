@@ -1,5 +1,8 @@
 #![allow(clippy::panic)]
 
+mod public_mix;
+mod v2_roofline;
+
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 use tempodb_engine::{Config, ShardedColdConfig, TempoDb, run_sharded_nvme_cold_benchmark};
@@ -32,7 +35,7 @@ struct RawNvmeRef {
 
 /// Direct same-host raw NVMe hardware probes via O_DIRECT io_uring fixed buffers & files.
 fn probe_raw_nvme(dirs: &[PathBuf], workers: usize, qd: usize) -> RawNvmeRef {
-    let pages_per_worker = 16_384usize; // 64 MiB per worker (1 GiB across 16 workers)
+    let pages_per_worker = 8_192usize; // 32 MiB per worker (512 MiB across 16 workers)
     let file_bytes = (pages_per_worker * PAGE_SIZE) as u64;
     let burst_bytes = 128 * PAGE_SIZE; // 512 KiB (exact Micron 7500 PRO MDTS)
 
@@ -76,7 +79,7 @@ fn probe_raw_nvme(dirs: &[PathBuf], workers: usize, qd: usize) -> RawNvmeRef {
     let seq_write_gb_s = ((workers as f64) * (file_bytes as f64)) / w_ns;
 
     // 2. Random 4 KiB READ_FIXED IOPS across all workers & drives.
-    let reads_per_worker = 40_000usize;
+    let reads_per_worker = 25_000usize;
     let rt0 = Instant::now();
     std::thread::scope(|scope| {
         for (w, path) in paths.iter().enumerate() {
@@ -166,19 +169,17 @@ fn probe_raw_nvme(dirs: &[PathBuf], workers: usize, qd: usize) -> RawNvmeRef {
     }
 }
 
-fn bench_cpu_kernels() {
+fn bench_keccak() {
     println!(
         "
-=== 1. CPU & DRAM Kernels (Zen 5 AVX-512F + MADV_HUGEPAGE 16-way MLP) ==="
+=== 1a. Keccak-256 SIMD Kernels (Scalar / AVX2 x4 / AVX-512F x8) ==="
     );
-
-    // Keccak-256: 32B key & 532B MPT branch node.
     for &(label, len) in &[("32B key", 32usize), ("532B branch", 532usize)] {
         let mut bufs = vec![vec![0x42u8; len]; 8];
         for (i, b) in bufs.iter_mut().enumerate() {
             b[0] = i as u8;
         }
-        let iters = 80_000usize;
+        let iters = 60_000usize;
 
         let t_s = Instant::now();
         let mut acc = 0u8;
@@ -213,8 +214,13 @@ fn bench_cpu_kernels() {
             ns_scalar / ns_x8
         );
     }
+}
 
-    // HotSlotTable MADV_HUGEPAGE (2M slots = ~208 MiB, exceeds 128 MiB L3 -> true DRAM random misses!).
+fn bench_hot_table() {
+    println!(
+        "
+=== 1b. HotSlotTable MADV_HUGEPAGE 16-Way MLP (208 MiB DRAM) ==="
+    );
     let cap = 2 * 1024 * 1024usize;
     let populate = 1_000_000usize;
     let mut table = HotSlotTable::with_capacity_pow2(cap);
@@ -282,7 +288,6 @@ fn bench_r3_parallel() {
         vals.push(LeafVal::from_slice(rlp.as_slice()).unwrap_or(LeafVal::EMPTY));
     }
 
-    // Build initial trie (T=1 vs T=16 root equivalence!).
     let mut r3_1 = ParallelR3::new(16_384);
     let mut r3_16 = ParallelR3::new(16_384);
     let mut noop = NoopReveal;
@@ -300,7 +305,6 @@ fn bench_r3_parallel() {
     let dt16 = t16.elapsed().as_secs_f64().max(1e-9);
     assert_eq!(root1, root16, "r3 T=1 != T=16!");
 
-    // Test bounded CLOCK re-blinding under tight cap (evict to 20% of live nodes -> 0 restarts!).
     let live_before = r3_16.total_live_nodes();
     r3_16.set_watermarks(600, 1000);
     let freed = r3_16.evict_all(2);
@@ -319,11 +323,12 @@ fn bench_r3_parallel() {
     );
 }
 
-fn bench_mirrored_wal(dir: &Path, raw_odsync_p50_us: f64) {
+fn bench_mirrored_wal(dir: &Path, raw_odsync_p50_us: Option<f64>) {
     println!(
         "
 === 3. Pre-Zeroed 4 KiB Mirrored WAL (O_DIRECT | O_DSYNC dual primary+mirror) ==="
     );
+    let _ = std::fs::create_dir_all(dir);
     let path = dir.join("bench_mirrored_wal.dat");
     let total_bytes = 16 * 1024 * 1024u64;
     let mut io = UringIo::new(UringConfig {
@@ -357,7 +362,6 @@ fn bench_mirrored_wal(dir: &Path, raw_odsync_p50_us: f64) {
             }),
         });
         let t = Instant::now();
-        // O_DSYNC on fd already guarantees durable commit on write completion (0 extra fdatasync syscall!).
         let _ = wal
             .append(&mut io, 0, &delta, false)
             .unwrap_or_else(|e| panic!("WAL append failed: {e}"));
@@ -368,17 +372,22 @@ fn bench_mirrored_wal(dir: &Path, raw_odsync_p50_us: f64) {
     lats.sort_unstable();
     let p50 = (percentile(&lats, 0.50) as f64) / 1000.0;
     let p99 = (percentile(&lats, 0.99) as f64) / 1000.0;
-    println!(
-        "  MirroredWal 4 KiB dual commit: p50={p50:5.1} us | p99={p99:5.1} us | ratio vs raw O_DSYNC={:.2}x",
-        p50 / raw_odsync_p50_us.max(0.1)
-    );
+    if let Some(raw_p50) = raw_odsync_p50_us {
+        println!(
+            "  MirroredWal 4 KiB dual commit: p50={p50:5.1} us | p99={p99:5.1} us | ratio vs raw O_DSYNC={:.2}x",
+            p50 / raw_p50.max(0.1)
+        );
+    } else {
+        println!("  MirroredWal 4 KiB dual commit: p50={p50:5.1} us | p99={p99:5.1} us");
+    }
 }
 
 fn bench_e2e_tempodb(dir: &Path) {
     println!(
         "
-=== 4. End-to-End TempoDb<UringIo> 2R/2W Payment Workload (Real Micron 7500 PRO NVMe) ==="
+=== 4. End-to-End TempoDb<UringIo> 2R/2W Payment Workload (Real NVMe) ==="
     );
+    let _ = std::fs::create_dir_all(dir);
     let cfg = Config::bench_default();
     let mut io = UringIo::new(UringConfig {
         sq_entries: 256,
@@ -421,7 +430,6 @@ fn bench_e2e_tempodb(dir: &Path) {
 
     let mut db = TempoDb::create(cfg, io).unwrap_or_else(|e| panic!("TempoDb::create: {e}"));
 
-    // Seed 2,000 accounts in 20 genesis blocks (100 accounts + 100 slots per block < 64 KiB WAL buf).
     let num_accounts = 2_000usize;
     for chunk in 0..20usize {
         db.begin_block().unwrap_or_else(|e| panic!("begin: {e}"));
@@ -442,7 +450,6 @@ fn bench_e2e_tempodb(dir: &Path) {
             .unwrap_or_else(|e| panic!("genesis commit: {e}"));
     }
 
-    // Run 64 blocks x 250 payment txs/block (16,000 txs = 32,000 reads + 32,000 writes) with Zipf(0.99)!
     let blocks = 64usize;
     let txs_per_block = 250usize;
     let zipf = ZipfSampler::new(num_accounts as u64, 0.99);
@@ -500,12 +507,129 @@ fn bench_e2e_tempodb(dir: &Path) {
     }
 }
 
+fn bench_nvme_cold(dir1: &Path, dir2: Option<&Path>, run_absent: bool) -> RawNvmeRef {
+    println!(
+        "
+=== 5. NVMe Roofline — 1x NVMe (16 cores, QD64/core = QD1024) ==="
+    );
+    let d1 = dir1.to_path_buf();
+    let raw1 = probe_raw_nvme(std::slice::from_ref(&d1), 16, 64);
+    println!(
+        "  RAW 1x NVMe: 4K READ_FIXED = {:9.0} IOPS | 512K WRITE_FIXED = {:5.2} GB/s | 4K O_DSYNC p50={:5.1} us p99={:5.1} us",
+        raw1.read_iops, raw1.seq_write_gb_s, raw1.odsync_4k_p50_us, raw1.odsync_4k_p99_us
+    );
+
+    let scfg1 = ShardedColdConfig {
+        nvme_dirs: vec![d1.clone()],
+        num_workers: 16,
+        pages_per_worker: 2_048,
+        qd_per_worker: 64,
+        keys_per_page: 48,
+    };
+    let cold1 = run_sharded_nvme_cold_benchmark(&scfg1, 20_000, 0)
+        .unwrap_or_else(|e| panic!("sharded 1x cold failed: {e}"));
+    println!(
+        "  tempodb 1x NVMe (100% present cold): {:9.0} IOPS ({:.2}x raw) | 512K CoW write={:5.2} GB/s ({:.2}x raw) | IOs/key={:.3}",
+        cold1.iops,
+        cold1.iops / raw1.read_iops.max(1.0),
+        cold1.write_burst_gb_s,
+        cold1.write_burst_gb_s / raw1.seq_write_gb_s.max(0.01),
+        cold1.ios_per_read
+    );
+
+    if run_absent {
+        let abs1 = run_sharded_nvme_cold_benchmark(&scfg1, 20_000, 100)
+            .unwrap_or_else(|e| panic!("sharded 1x absent failed: {e}"));
+        println!(
+            "  tempodb 1x NVMe (100% absent cold):  {:9.0} lookups/s | NVMe IOs/absent key={:.4} (bloom+fence pruned {}/{})",
+            abs1.reads_per_sec, abs1.ios_per_read, abs1.bloom_pruned, abs1.total_reads
+        );
+    }
+
+    if let Some(d2) = dir2
+        && std::fs::create_dir_all(d2).is_ok()
+    {
+        println!(
+            "
+=== 6. NVMe Roofline — 2x NVMe Striped (16 cores, QD64/core) ==="
+        );
+        let dirs2 = vec![d1, d2.to_path_buf()];
+        let raw2 = probe_raw_nvme(&dirs2, 16, 64);
+        println!(
+            "  RAW 2x NVMe: 4K READ_FIXED = {:9.0} IOPS | 512K WRITE_FIXED = {:5.2} GB/s",
+            raw2.read_iops, raw2.seq_write_gb_s
+        );
+        let scfg2 = ShardedColdConfig {
+            nvme_dirs: dirs2,
+            num_workers: 16,
+            pages_per_worker: 2_048,
+            qd_per_worker: 64,
+            keys_per_page: 48,
+        };
+        let cold2 = run_sharded_nvme_cold_benchmark(&scfg2, 20_000, 0)
+            .unwrap_or_else(|e| panic!("sharded 2x cold failed: {e}"));
+        println!(
+            "  tempodb 2x NVMe (100% present cold): {:9.0} IOPS ({:.2}x raw) | 512K CoW write={:5.2} GB/s ({:.2}x raw) | IOs/key={:.3}",
+            cold2.iops,
+            cold2.iops / raw2.read_iops.max(1.0),
+            cold2.write_burst_gb_s,
+            cold2.write_burst_gb_s / raw2.seq_write_gb_s.max(0.01),
+            cold2.ios_per_read
+        );
+    }
+
+    raw1
+}
+
+fn bench_absent_only(dir1: &Path) {
+    println!(
+        "
+=== 5b. NVMe 100% Absent Cold Bloom+Fence Pruning (16 cores) ==="
+    );
+    let scfg1 = ShardedColdConfig {
+        nvme_dirs: vec![dir1.to_path_buf()],
+        num_workers: 16,
+        pages_per_worker: 2_048,
+        qd_per_worker: 64,
+        keys_per_page: 48,
+    };
+    let abs1 = run_sharded_nvme_cold_benchmark(&scfg1, 20_000, 100)
+        .unwrap_or_else(|e| panic!("sharded 1x absent failed: {e}"));
+    println!(
+        "  tempodb 1x NVMe (100% absent cold):  {:9.0} lookups/s | NVMe IOs/absent key={:.4} (bloom+fence pruned {}/{})",
+        abs1.reads_per_sec, abs1.ios_per_read, abs1.bloom_pruned, abs1.total_reads
+    );
+}
+
+fn print_usage() {
+    println!(
+        "Usage: tempodb-bench [--dir1 PATH] [--dir2 PATH] [--bench NAME]
+         Benchmarks:
+           all (default)     Run full v1 + v2 roofline & public-mix TIP ladder suite
+           keccak            Keccak-256 scalar vs AVX2 x4 vs AVX-512F x8
+           hot               HotSlotTable 208 MiB DRAM 16-way MLP (1C & 16C)
+           r3                16-shard ParallelR3 Ethereum MPT + CLOCK re-blinding
+           wal               Pre-zeroed 4 KiB Mirrored WAL O_DIRECT | O_DSYNC
+           nvme-cold         1x/2x NVMe raw probe + sharded 4 KiB cold store
+           absent            100% absent cold bloom+fence pruning
+           e2e               End-to-end TempoDb<UringIo> 2R/2W Zipf(0.99)
+           blake3            BLAKE3-256 SIMD (scalar/x8/x16) + 16C committer speedup
+           subpage           16C NVMe 512 B sub-page vs 4 KiB page cold reads
+           l1-wa             Real NVMe L0->L1 write-amp (<=250 B/upd) + TIP-5 expiry
+           vault-lane        Contended UserVault pinned lane + 15 parallel threads
+           public-mix        16C public-mix Progressive TIP Ladder (Rung 0c..Rung 4)
+           public-mix-cold   Real NVMe cold public-mix (0.746 IO/tx) Rung 0c..Rung 4"
+    );
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let mut dir1 = std::env::var("TEMPODB_BENCH_DIR1")
         .map(PathBuf::from)
         .unwrap_or_else(|_| std::env::temp_dir().join("tempodb_bench_d1"));
     let mut dir2: Option<PathBuf> = std::env::var("TEMPODB_BENCH_DIR2").ok().map(PathBuf::from);
+    let mut selected: Vec<String> = Vec::new();
+
     let mut i = 1usize;
     while i < args.len() {
         match args[i].as_str() {
@@ -517,89 +641,97 @@ fn main() {
                 dir2 = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
             }
+            "--bench" if i + 1 < args.len() => {
+                for part in args[i + 1].split(',') {
+                    if !part.is_empty() {
+                        selected.push(part.to_string());
+                    }
+                }
+                i += 2;
+            }
+            "--help" | "-h" => {
+                print_usage();
+                return;
+            }
             _ => i += 1,
         }
     }
-    let _ = std::fs::create_dir_all(&dir1);
-
-    println!("==========================================================================");
-    println!(" tempodb Hardware-Roofline Benchmark Suite (Same-Host Direct References)");
-    println!("==========================================================================");
-
-    bench_cpu_kernels();
-    bench_r3_parallel();
-
-    // 1x Micron 7500 PRO NVMe direct probe vs 16-core shared-nothing tempodb cold store!
-    println!(
-        "
-=== 5. NVMe Roofline — 1x Micron 7500 PRO (16 cores, QD64/core = QD1024) ==="
-    );
-    let raw1 = probe_raw_nvme(std::slice::from_ref(&dir1), 16, 64);
-    println!(
-        "  RAW 1x NVMe: 4K READ_FIXED = {:9.0} IOPS | 512K WRITE_FIXED = {:5.2} GB/s | 4K O_DSYNC p50={:5.1} us p99={:5.1} us",
-        raw1.read_iops, raw1.seq_write_gb_s, raw1.odsync_4k_p50_us, raw1.odsync_4k_p99_us
-    );
-
-    bench_mirrored_wal(&dir1, raw1.odsync_4k_p50_us);
-
-    let scfg1 = ShardedColdConfig {
-        nvme_dirs: vec![dir1.clone()],
-        num_workers: 16,
-        pages_per_worker: 4096, // 256 MiB total across 16 shards
-        qd_per_worker: 64,
-        keys_per_page: 48,
-    };
-    let cold1 = run_sharded_nvme_cold_benchmark(&scfg1, 30_000, 0)
-        .unwrap_or_else(|e| panic!("sharded 1x cold failed: {e}"));
-    let abs1 = run_sharded_nvme_cold_benchmark(&scfg1, 30_000, 100)
-        .unwrap_or_else(|e| panic!("sharded 1x absent failed: {e}"));
-    println!(
-        "  tempodb 1x NVMe (100% present cold): {:9.0} IOPS ({:.2}x raw) | 512K CoW write={:5.2} GB/s ({:.2}x raw) | IOs/key={:.3}",
-        cold1.iops,
-        cold1.iops / raw1.read_iops.max(1.0),
-        cold1.write_burst_gb_s,
-        cold1.write_burst_gb_s / raw1.seq_write_gb_s.max(0.01),
-        cold1.ios_per_read
-    );
-    println!(
-        "  tempodb 1x NVMe (100% absent cold):  {:9.0} lookups/s | NVMe IOs/absent key={:.4} (bloom+fence pruned {}/{})",
-        abs1.reads_per_sec, abs1.ios_per_read, abs1.bloom_pruned, abs1.total_reads
-    );
-
-    // Optional 2x NVMe striped run when --dir2 / TEMPODB_BENCH_DIR2 is provided!
-    if let Some(dir2) = dir2.as_ref()
-        && std::fs::create_dir_all(dir2).is_ok()
-    {
-        println!(
-            "
-=== 6. NVMe Roofline — 2x Micron 7500 PRO Striped (16 cores, QD64/core) ==="
-        );
-        let dirs2 = vec![dir1.clone(), dir2.clone()];
-        let raw2 = probe_raw_nvme(&dirs2, 16, 64);
-        println!(
-            "  RAW 2x NVMe: 4K READ_FIXED = {:9.0} IOPS | 512K WRITE_FIXED = {:5.2} GB/s",
-            raw2.read_iops, raw2.seq_write_gb_s
-        );
-        let scfg2 = ShardedColdConfig {
-            nvme_dirs: dirs2,
-            num_workers: 16,
-            pages_per_worker: 4096,
-            qd_per_worker: 64,
-            keys_per_page: 48,
-        };
-        let cold2 = run_sharded_nvme_cold_benchmark(&scfg2, 30_000, 0)
-            .unwrap_or_else(|e| panic!("sharded 2x cold failed: {e}"));
-        println!(
-            "  tempodb 2x NVMe (100% present cold): {:9.0} IOPS ({:.2}x raw) | 512K CoW write={:5.2} GB/s ({:.2}x raw) | IOs/key={:.3}",
-            cold2.iops,
-            cold2.iops / raw2.read_iops.max(1.0),
-            cold2.write_burst_gb_s,
-            cold2.write_burst_gb_s / raw2.seq_write_gb_s.max(0.01),
-            cold2.ios_per_read
-        );
-        let _ = std::fs::remove_dir_all(dir2);
+    if selected.is_empty() {
+        selected.push("all".to_string());
     }
 
-    bench_e2e_tempodb(&dir1);
-    let _ = std::fs::remove_dir_all(&dir1);
+    let run_dir1 = dir1.join("tempodb_bench_run");
+    let run_dir2 = dir2.as_ref().map(|d| d.join("tempodb_bench_run"));
+    std::fs::create_dir_all(&run_dir1)
+        .unwrap_or_else(|e| panic!("failed to create --dir1 ({}): {e}", run_dir1.display()));
+    if let Some(d2) = run_dir2.as_ref() {
+        std::fs::create_dir_all(d2)
+            .unwrap_or_else(|e| panic!("failed to create --dir2 ({}): {e}", d2.display()));
+    }
+
+    let mut nvme_dirs = vec![run_dir1.clone()];
+    if let Some(d2) = run_dir2.as_ref() {
+        nvme_dirs.push(d2.clone());
+    }
+
+    println!("==========================================================================");
+    println!(" tempodb Hardware-Roofline & v2 public-mix TIP Ladder Benchmark Suite");
+    println!("==========================================================================");
+
+    let t_suite = Instant::now();
+    for bench_name in &selected {
+        match bench_name.as_str() {
+            "all" => {
+                bench_keccak();
+                bench_hot_table();
+                bench_r3_parallel();
+                let raw1 = bench_nvme_cold(&run_dir1, run_dir2.as_deref(), true);
+                bench_mirrored_wal(&run_dir1, Some(raw1.odsync_4k_p50_us));
+                bench_e2e_tempodb(&run_dir1);
+                v2_roofline::bench_blake3();
+                v2_roofline::bench_subpage_nvme(&nvme_dirs);
+                v2_roofline::bench_l1_write_amp(&run_dir1);
+                public_mix::bench_vault_lane();
+                public_mix::bench_public_mix_tip_ladder(&run_dir1);
+                public_mix::bench_public_mix_cold(&nvme_dirs);
+            }
+            "keccak" => bench_keccak(),
+            "hot" => bench_hot_table(),
+            "r3" => bench_r3_parallel(),
+            "wal" => bench_mirrored_wal(&run_dir1, None),
+            "nvme-cold" => {
+                let _ = bench_nvme_cold(&run_dir1, run_dir2.as_deref(), false);
+            }
+            "absent" => bench_absent_only(&run_dir1),
+            "e2e" => bench_e2e_tempodb(&run_dir1),
+            "blake3" => v2_roofline::bench_blake3(),
+            "subpage" => v2_roofline::bench_subpage_nvme(&nvme_dirs),
+            "l1-wa" => v2_roofline::bench_l1_write_amp(&run_dir1),
+            "vault-lane" => public_mix::bench_vault_lane(),
+            "public-mix" => public_mix::bench_public_mix_tip_ladder(&run_dir1),
+            "public-mix-cold" => public_mix::bench_public_mix_cold(&nvme_dirs),
+            other => {
+                eprintln!("Unknown --bench target: {other}");
+                print_usage();
+                let _ = std::fs::remove_dir_all(&run_dir1);
+                if let Some(d2) = run_dir2.as_ref() {
+                    let _ = std::fs::remove_dir_all(d2);
+                }
+                std::process::exit(1);
+            }
+        }
+    }
+
+    println!(
+        "
+==========================================================================
+ Done in {:.2}s (all temp files removed).
+==========================================================================",
+        t_suite.elapsed().as_secs_f64()
+    );
+
+    let _ = std::fs::remove_dir_all(&run_dir1);
+    if let Some(d2) = run_dir2.as_ref() {
+        let _ = std::fs::remove_dir_all(d2);
+    }
 }

@@ -6,6 +6,7 @@ members = [
     "crates/pages",
     "crates/wal",
     "crates/hot",
+    "crates/mvcc",
     "crates/r3",
     "crates/ndb",
     "crates/engine",

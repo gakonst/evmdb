@@ -2,6 +2,21 @@ use core::fmt;
 
 pub const PAGE_SIZE: usize = 4096;
 pub const SECTOR_SIZE: usize = 512;
+pub const SUBPAGE_SIZE: usize = 512;
+pub const EXPIRY_IMMORTAL: u32 = 0;
+
+/// State expiry epoch marker. `EXPIRY_IMMORTAL` (0) never expires.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct ExpiryEpoch(pub u32);
+
+impl ExpiryEpoch {
+    pub const IMMORTAL: Self = Self(EXPIRY_IMMORTAL);
+
+    #[inline]
+    pub const fn is_expired(self, current_epoch: u32) -> bool {
+        self.0 != EXPIRY_IMMORTAL && current_epoch >= self.0
+    }
+}
 
 pub type BlockNum = u64;
 pub type Epoch = u64;
@@ -278,5 +293,28 @@ impl Account {
             && self.balance.is_zero()
             && self.storage_root == EMPTY_ROOT_HASH
             && self.code_hash == EMPTY_CODE_HASH
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expiry_epoch_and_constants() {
+        assert_eq!(SUBPAGE_SIZE, 512);
+        assert_eq!(EXPIRY_IMMORTAL, 0);
+
+        let immortal = ExpiryEpoch::IMMORTAL;
+        assert_eq!(immortal, ExpiryEpoch::default());
+        assert!(!immortal.is_expired(0));
+        assert!(!immortal.is_expired(1));
+        assert!(!immortal.is_expired(u32::MAX));
+
+        let exp = ExpiryEpoch(10);
+        assert!(!exp.is_expired(0));
+        assert!(!exp.is_expired(9));
+        assert!(exp.is_expired(10));
+        assert!(exp.is_expired(11));
     }
 }

@@ -1,4 +1,4 @@
-use tempodb_primitives::{Result, SECTOR_SIZE};
+use tempodb_primitives::{Result, SECTOR_SIZE, SUBPAGE_SIZE};
 
 /// Logical file slot registered with an `IoEngine`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -42,6 +42,23 @@ impl IoOp {
             kind: IoOpKind::Read,
             offset,
             len,
+            buf_idx,
+        }
+    }
+
+    /// Construct a 512-byte sector-aligned sub-page read into fixed buffer slot `buf_idx`.
+    #[inline]
+    pub const fn read_subpage(id: OpId, file: FileId, offset: u64, buf_idx: u16) -> Self {
+        assert!(
+            offset.is_multiple_of(SUBPAGE_SIZE as u64),
+            "IoOp::read_subpage requires 512B aligned offset"
+        );
+        Self {
+            id,
+            file,
+            kind: IoOpKind::Read,
+            offset,
+            len: SUBPAGE_SIZE as u32,
             buf_idx,
         }
     }
@@ -242,4 +259,27 @@ pub trait IoEngine {
 
     /// Cumulative I/O statistics.
     fn stats(&self) -> IoStats;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_subpage_constructs_aligned_512b_op() {
+        let op = IoOp::read_subpage(7, FileId::DATA, 1536, 3);
+        assert_eq!(op.id, 7);
+        assert_eq!(op.file, FileId::DATA);
+        assert_eq!(op.kind, IoOpKind::Read);
+        assert_eq!(op.offset, 1536);
+        assert_eq!(op.len, SUBPAGE_SIZE as u32);
+        assert_eq!(op.buf_idx, 3);
+        assert!(op.is_sector_aligned());
+    }
+
+    #[test]
+    #[should_panic(expected = "512B aligned")]
+    fn read_subpage_rejects_unaligned_offset() {
+        let _ = IoOp::read_subpage(1, FileId::DATA, 513, 0);
+    }
 }

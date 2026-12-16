@@ -1,45 +1,77 @@
-# tempodb Ruthless Goals
+# tempodb v2 Goals & Exit Gates
 
-Hard, falsifiable hardware-roofline targets measured on `HEAD` against same-host direct hardware probes.
-No composite scores. No extrapolated numbers.
+`tempodb` v2 is a **unified, zero-migration, TIP-ready blockchain state database** engineered for pure CPU + NVMe + DRAM. It ships **Day-0 Mainnet (T12–T15) compatible with zero TIPs required**, and unlocks every rung of the Progressive TIP Ladder (TIP 1 through TIP 5) via runtime `ForkPolicy` switches with **zero on-disk data migration**.
 
-## 1. Hardware-Roofline Targets
+---
 
-All ratios are `tempodb median / same-host direct hardware reference median` measured by `tempodb-bench limits` on the same machine, filesystem, and NVMe drive(s).
+## 1. Zero-Migration TIP-Ready Design
 
-| Pillar | Same-Host Direct Hardware Reference | `tempodb` Target |
+Every v2 on-disk structure and state machine is provisioned from Block 0 so protocol upgrades require flipping a `ForkPolicy` bit at a fork height—never re-indexing, re-hashing, or migrating historical pages:
+
+| Capability | Day-0 Mainnet (T12–T15, 0 TIPs) | TIP Upgrade (`ForkPolicy` Switch) | Disk Migration |
+|---|---|---|---|
+| **State Commitment** | `EthMptKeccak` (exact Ethereum hexary RLP MPT, AVX-512/AVX2 Keccak-256) | **TIP 3a** `DelayedRoot` (pipelined N-block lag) · **TIP 3b** `FlatBinaryBlake3` | **Zero** |
+| **Expiring Nonces** | `T11Ring-2phase` (isolated `ndb`, backward-shift reaping, 0 tombstones) | **TIP 1** `EpochDrop` (O(1) epoch rotation, 0 MPT leaves/tx) | **Zero** |
+| **Parallel Execution** | `Block-STM` optimistic MVCC (`MvMemory`) | **TIP 2** `DeltaAdd` (+ `rogue-SLOAD` guard) · **TIP 4** Static DAG + lane-pinning | **Zero** |
+| **State Lifecycle** | 4-byte `expiry_epoch = 0` pre-allocated in every leaf header | **TIP 5** State Expiry (compaction-time eviction + proof-based resurrection) | **Zero** |
+
+---
+
+## 2. Hard Engineering Invariants
+
+These invariants are non-negotiable and continuously enforced by CI, workspace lints, and deterministic simulation:
+
+1. **Zero external crates:** `Cargo.lock` contains **0** third-party crates. Pure Rust `std`/`core` + direct Linux syscalls (`io_uring`, `O_DIRECT`, `fdatasync`, `mmap`, `madvise`).
+2. **Zero hot-path heap allocations:** Every slab, ring, page pool, directory buffer, trie arena, MVCC slot, and I/O buffer is preallocated at startup. `CountingAllocator` + `AllocGuard::assert_zero()` enforces **0 allocations and 0 reallocations** across reads, writes, MVCC execution, WAL commits, state commitment, nonce reaping, and compaction beats.
+3. **TigerStyle safety & determinism:**
+   - Workspace Clippy lints deny `unwrap_used`, `expect_used`, `todo`, `unimplemented`, `dbg_macro`, and `unsafe_op_in_unsafe_fn`.
+   - Paired pre/post assertions on every state-machine transition; explicit loop bounds; explicit fixed-width integers (`u8`–`u128`); deterministic iteration order everywhere.
+   - No fake caps and no silent drops: capacities derive from startup `HostProfile` / `StorageBudget`, and exhaustion returns typed `Refusal::{Full, Busy, EpochPinned}`.
+   - Pure Sans-IO state machines: production `UringIo` and deterministic `SimIo` execute identical logic.
+4. **Pure CPU + NVMe + DRAM:** Commodity CPU + NVMe + DRAM only—zero external accelerators, zero `fork()`, zero multi-GB shmem stagers, zero kernel page-cache double-caching.
+5. **`nanorust` primary feedback loop:** All build, check, test, simulation, and benchmark workflows run with `nanorust` as the primary compiler driver, tracking compile latency and `nanorust -O3` vs `LLVM -O3` runtime parity (**`<= 1.00x`** target).
+
+---
+
+## 3. Measurable v2 Targets & Exit Gates
+
+All hardware-roofline ratios are measured on `HEAD` via `tempodb-bench` against same-host direct hardware probes. No composite scores; no extrapolated numbers.
+
+### 3.1 Hardware-Roofline & Storage Gates
+
+| Pillar | Reference Baseline | v2 Target / Exit Gate |
 |---|---|---|
-| **Cold 4 KiB Random Read IOPS (1x / 2x NVMe)** | Direct 16C `io_uring` `READ_FIXED` QD128 | **>= 0.85x** raw NVMe IOPS, **<= 1.02** IOs/present key, **<= 1.02x** read-byte amp |
-| **Cold Absent-Key Rejection** | 0 NVMe IOs ideal | **<= 0.03** NVMe IOs / absent key (256-bit fence + 128-bit bloom + `Absent` cache) |
-| **Sequential Compaction Write BW (1x / 2x NVMe)** | Direct 512 KiB `WRITE_FIXED` QD32 | **>= 0.85x** raw sequential NVMe write BW (0 kernel splits at `MDTS = 512 KiB`) |
-| **Durable Mirrored WAL Commit (4 KiB PLP)** | Direct pre-zeroed 4 KiB `O_DIRECT | O_DSYNC` | **<= 1.30x** direct `O_DSYNC` p50 (dual write in 1 `io_uring_enter`, 0 512B->4K RMW) |
-| **Hot DRAM Batch Lookup (`HotTable`)** | 16-way MLP THP DRAM miss | **<= 15 ns/key** (>= 65M/s/core, >= 500M/s across 16C), **0** Keccak on hot reads |
-| **SIMD Keccak-256 (`r3` hashing)** | AVX-512F 8-way / AVX2 4-way | **>= 3.0x** over scalar (<= 60 ns/hash amortized on 532 B branches & 32 B keys) |
-| **Bounded `r3` MPT (16 shards, 10% RAM cap)** | 16C AVX-512 Keccak roofline | **>= 3.0M** leaves/s under continuous CLOCK re-blinding (**0** restarts, **0** OOM) |
-| **End-to-End 2R/2W Payment Workload** | Hardware-bound per regime | **Hot:** >= 2.0M tx/s · **Zipf(0.99):** >= 750k tx/s · **Cold:** >= 0.80x `raw_iops / cold_reads_per_tx` · **Compaction p99 <= 1.8x p50** |
-| **Nonce-Ring Write Amp (`ndb`)** | Isolated high-churn ring | **< 5%** of total store write bytes; **0** tombstones across 10M+ epochs |
+| **Cold 4 KiB Random Read IOPS** | Direct 16C `io_uring` `READ_FIXED` QD128 | **>= 0.85x** raw NVMe IOPS, **<= 1.02** IOs/present key, **<= 1.02x** read-byte amp |
+| **512 B Sub-Page Cold Read** | Direct 512 B `O_DIRECT` random read (512e NS) | **>= 0.85x** raw sub-page IOPS, **<= 0.25x** DMA bytes vs 4 KiB read |
+| **Cold Absent-Key Rejection** | 0 NVMe IOs ideal | **<= 0.03** NVMe IOs/absent key (L1 bloom + 2-level dir fences + `Absent` cache) |
+| **L0/L1/L2 Compaction Write BW** | Direct 512 KiB `WRITE_FIXED` QD32 | **>= 0.85x** raw sequential NVMe write BW, **0** kernel splits at `MDTS = 512 KiB` |
+| **SSD Wear (Coupon-Collector Guard)** | 4 KiB CoW baseline (8–10 DWPD) | **0.5–0.7 DWPD** @ 300k TPS · **<= 1.2 DWPD** @ 3M TPS |
+| **Durable Mirrored WAL Commit** | Direct pre-zeroed 4 KiB `O_DIRECT \| O_DSYNC` | **<= 1.30x** direct `O_DSYNC` p50 (dual write in 1 `io_uring_enter`, 0 512B→4K RMW) |
+| **Hot DRAM Batch Lookup (`ShardedHotTable`)** | 16-way MLP THP DRAM miss | **<= 15 ns/key** (>= 65M/s/core), **0** Keccak on hot reads |
+| **SIMD State Hashing** | Scalar Keccak-256 / BLAKE3 | Keccak-256 **>= 3.0x** over scalar (AVX-512F x8 / AVX2 x4) · BLAKE3 **>= 6 GB/s/core** |
+| **Bounded `StateCommitter` (10% RAM cap)** | 16-shard parallel roofline | **>= 3.0M** MPT leaves/s under continuous CLOCK re-blinding (**0** restarts, **0** OOM) |
+| **Resident RAM Envelope** | 2-level compact directory | **<= 5.0 GB** @ 100 GiB on-disk state · **<= 6.0 GB** @ 1 TiB on-disk state |
+| **Nonce-Ring Write Amp (`ShardedNonceDb`)** | Isolated high-churn ring | **< 5%** of total store write bytes; **0** tombstones across 10M+ epochs |
 
-## 2. Eliminated Legacy Bottlenecks
+### 3.2 Progressive TIP Ladder Throughput Gates
 
-- **No `fork()`, no multi-GB shmem stagers, no minor page-fault storms:** single-process thread-per-core shared-nothing shards (`W = 1..16`) with `MADV_HUGEPAGE` static arenas.
-- **No buffered `pread64` / no 16x readahead bloat:** 100% `O_DIRECT` `io_uring` (`SINGLE_ISSUER | DEFER_TASKRUN | COOP_TASKRUN | SUBMIT_ALL | CLAMP`) + registered fixed buffers & files + batched QD32-256 prefetch + multi-NVMe striping (`1..D` drives).
-- **No unbounded `r3` memory / no 4-80 s worker restarts:** fixed `StaticSlab<TrieNode>` with in-place epoch-safe CLOCK subtrie re-blinding + batched async reveal.
-- **No 2-24 s stop-the-world CoW merges / no O(store) index reloads:** TigerBeetle paced sliced compaction (bars & beats, 512 KiB coalesced CoW writes) + O(1) atomic double-buffered per-slice RAM index swap + `<= 2 bars` uncompacted delta cap.
-- **No 75 us ext4 append-journal WAL commits & no 512B->4K NVMe RMW:** preallocated, pre-zeroed 4 KiB-aligned mirrored circular WAL ring tolerating 512 B torn sectors on crash.
-- **No O(N) delta scans:** O(1) static open-addressed delta map + intrusive per-slice dirty list.
-- **No cold absent-key disk probes:** exact 256-bit key fences + 128-bit bloom filter + hot-tier negative (`Absent`) cache.
-- **No 88% nonce-ring write amplification:** isolated `ndb` with backward-shift deletion, MVCC ring, own mirrored WAL, alternating checkpoints, and own bounded `r3` trie.
+| Rung | 16C Zen 5 + 2x Gen4 NVMe | 128C Zen 5 + 4x Gen5 NVMe | DB CPU Budget |
+|---|---:|---:|---:|
+| **Rung 0a / 0b** (Day-0 caps) | 120k / 300k TPS | 120k / 300k TPS | <= 13.00 core-µs/tx |
+| **Rung 0c** (Day-0 uncapped DB silicon) | **>= 1.23M TPS** | **>= 9.84M TPS** | <= 13.00 core-µs/tx |
+| **Rung 1** (+TIP 1 `EpochDrop`) | **>= 1.90M TPS** | **>= 15.19M TPS** | <= 8.43 core-µs/tx |
+| **Rung 2** (+TIP 2/3a + userspace NVMe) | **>= 2.48M TPS** | **>= 16.09M TPS** | <= 6.46 core-µs/tx |
+| **Rung 3** (+TIP 4 Static DAG) | **>= 2.73M TPS** | **>= 16.09M TPS** | <= 5.86 core-µs/tx |
+| **Rung 4** (+TIP 3b BLAKE3 + TIP 5 Expiry) | **>= 3.13M TPS** (<= 7/16 cores) | **>= 16.53M TPS** | <= 2.25 core-µs/tx |
 
-## 3. Code, Memory & Verification Discipline
+### 3.3 Verification & DST Exit Gates
 
-- **Zero external crates:** `Cargo.lock` contains `0` crates.io dependencies (pure `std`/`core` + raw Linux syscalls).
-- **Zero steady-state heap allocations:** enforced via `CountingAllocator` + `AllocGuard::assert_zero()` across reads, writes, commits, MPT hashing, and compaction.
-- **Zero `Mutex`/`RwLock` on hot paths:** shared-nothing per-core shards + lock-free SPSC rings + atomic double-buffered index generation flips.
-- **Zero fake caps:** capacities derive from startup `HostProfile` / `StorageBudget`; physical exhaustion returns typed `Refusal::{Full, Busy, EpochPinned}`.
-- **TigerStyle:** workspace lints deny `unwrap_used`, `expect_used`, `todo`, `unimplemented`, `dbg_macro`, `unsafe_op_in_unsafe_fn`; paired pre/post assertions; bounded loops; deterministic iteration everywhere.
-- **Ironclad DST (`tempodb-sim`):**
-  - `>= 1,000` deterministic seeds passing bit-for-bit against an exact Ethereum MPT differential oracle (`RefMpt`).
-  - Double-run determinism (`T=1 == T=N`) producing bit-identical state roots and durable disk digests.
-  - Scale-cost verification (`--scale 1,8,64`): core loop work/op growth `<= 2.0x` at 64x store size.
-  - `>= 25` planted fault canaries (`--canaries`): **100% killed, 0 survived**.
-- **`nanorust` feedback loop:** build, check, test, sim, and benchmark with `nanorust` as primary compiler driver, tracking compile times and `nanorust -O3` vs LLVM `-O3` runtime parity (`<= 1.00x` target).
+A v2 release candidate passes only when **all** of the following pass cleanly on `HEAD`:
+
+- `cargo fmt --all --check` and `cargo clippy --release --workspace --all-targets -- -D warnings`: **0 warnings**.
+- **Zero third-party crates:** `Cargo.lock` verified empty of external dependencies.
+- **Zero hot-path allocations:** `AllocGuard` passes across all unit, integration, sim, and benchmark runs.
+- **Multi-seed DST (`tempodb-sim`):** **>= 1,000 seeds** passing bit-for-bit against the pure differential oracle (`RefStateOracle`) across torn 512 B sectors, reordered I/O completions, power-loss crashes, bitflips, eviction pressure, and mid-run `ForkPolicy` transitions.
+- **Double-run determinism:** `T=1 == T=N` producing bit-identical state roots, NDB roots, and durable disk digests.
+- **Scale-cost proof (`--scale 1,8,64`):** core loop `work/op` growth **<= 2.0x** at 64x store size.
+- **Planted fault canaries (`--canaries`):** **>= 35 canaries** (40 defined across all 10 state machines) — **100% killed, 0 survived**.

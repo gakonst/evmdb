@@ -1392,6 +1392,71 @@ impl ParallelR3 {
         self.shards[nib].upsert(hashed_key, val, 1, epoch, reveal)
     }
 
+    /// Upsert pre-sharded batches across all 16 nibble shards in parallel using `NoopReveal`.
+    ///
+    /// Each `shard_batches[s]` must contain only keys with top nibble `key.0[0] >> 4 == s`.
+    pub fn upsert_sharded_parallel(
+        &mut self,
+        shard_batches: &[Vec<(H256, LeafVal)>; 16],
+        epoch: u64,
+    ) -> Result<()> {
+        let non_empty = shard_batches.iter().filter(|b| !b.is_empty()).count();
+        if non_empty == 0 {
+            return Ok(());
+        }
+        if non_empty == 1 {
+            let mut reveal = NoopReveal;
+            for (s, batch) in shard_batches.iter().enumerate() {
+                if batch.is_empty() {
+                    continue;
+                }
+                let shard = &mut self.shards[s];
+                for &(key, val) in batch {
+                    if (key.0[0] >> 4) as usize != s {
+                        return Err(Error::InvalidInput(
+                            "r3 upsert_sharded_parallel key routed to wrong shard",
+                        ));
+                    }
+                    shard.upsert(&key, val, 1, epoch, &mut reveal)?;
+                }
+            }
+            return Ok(());
+        }
+
+        let mut results = [Ok(()); 16];
+        std::thread::scope(|scope| {
+            for ((s, shard), (batch, res)) in self
+                .shards
+                .iter_mut()
+                .enumerate()
+                .zip(shard_batches.iter().zip(results.iter_mut()))
+            {
+                if batch.is_empty() {
+                    continue;
+                }
+                scope.spawn(move || {
+                    let mut reveal = NoopReveal;
+                    for &(key, val) in batch {
+                        if (key.0[0] >> 4) as usize != s {
+                            *res = Err(Error::InvalidInput(
+                                "r3 upsert_sharded_parallel key routed to wrong shard",
+                            ));
+                            return;
+                        }
+                        if let Err(e) = shard.upsert(&key, val, 1, epoch, &mut reveal) {
+                            *res = Err(e);
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        for r in results {
+            r?;
+        }
+        Ok(())
+    }
+
     pub fn compute_root(&mut self, threads: usize) -> Result<H256> {
         let mut non_empty = 0usize;
         let mut sole_nib = 0usize;

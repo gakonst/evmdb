@@ -10,6 +10,7 @@ tempodb-io = { path = "../io" }
 tempodb-pages = { path = "../pages" }
 tempodb-wal = { path = "../wal" }
 tempodb-hot = { path = "../hot" }
+tempodb-mvcc = { path = "../mvcc" }
 tempodb-r3 = { path = "../r3" }
 tempodb-ndb = { path = "../ndb" }
 

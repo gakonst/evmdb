@@ -1,7 +1,8 @@
-use tempodb_ndb::NonceDbCanaries;
+use tempodb_mvcc::MvCanaries;
+use tempodb_ndb::{NonceDbCanaries, ShardedNonceCanaries};
 use tempodb_pages::SuperblockCanaries;
-use tempodb_primitives::{BlockNum, Epoch, Error, PageId, Result};
-use tempodb_r3::R3Canaries;
+use tempodb_primitives::{BlockNum, Epoch, Error, ForkPolicy, PageId, Result};
+use tempodb_r3::{Blake3Canaries, R3Canaries};
 
 /// Planted fault canaries proving every state-machine invariant is actively enforced by DST.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -39,9 +40,59 @@ pub enum Canary {
     SkipNdbCkSync,
     // 7. Static allocation invariant
     HotPathHeapAlloc,
+    // 8. v2 MvMemory / Block-STM / TIP-2 / TIP-4
+    SkipReadValidation,
+    SkipRogueSloadMaterialize,
+    DropDeltaFold,
+    WrongLanePinning,
+    // 9. v2 3-Tier L0/L1/L2 + TIP-5 Expiry + CompactDir
+    BypassL1Bloom,
+    SkipTip5ExpirySweep,
+    CorruptL1BlockCrc,
+    WrongCompactDirLookup,
+    // 10. v2 ShardedNonceDb (T11Ring 2-phase & TIP-1 EpochDrop)
+    EpochDropEarly,
+    SkipShardedReplayCheck,
+    BreakRingPtrOrder,
+    // 11. v2 UnifiedCommitter (TIP-3a DelayedRoot & TIP-3b FlatBinaryBlake3)
+    WrongBlake3LeafOrder,
+    SkipBlake3ParentRehash,
+    WrongDelayedRootLag,
+    // 12. v2 512 B Sub-Page / Passthrough
+    CorruptSubpageCrc,
 }
 
 impl Canary {
+    /// All 25 v1 planted fault canaries.
+    pub const V1_ALL: &'static [Canary] = &[
+        Canary::SkipDataSync,
+        Canary::ReuseActivePage,
+        Canary::IgnoreSbCrc,
+        Canary::SkipMirrorHeal,
+        Canary::IgnoreWalCrc,
+        Canary::AcceptGapSeq,
+        Canary::SkipBarBackpressure,
+        Canary::PublishBeforeSync,
+        Canary::BrokenKeyFence,
+        Canary::SkipEip6780Wipe,
+        Canary::PruneDestroyEarly,
+        Canary::QuadraticScan,
+        Canary::BypassBloom,
+        Canary::NoCoalesce,
+        Canary::IgnorePageCrc,
+        Canary::WrongHpPrefix,
+        Canary::InlineThresholdBug,
+        Canary::EvictDirtyNode,
+        Canary::SkipEpochPin,
+        Canary::SkipRevealHashCheck,
+        Canary::LeaveTombstone,
+        Canary::BreakShiftChain,
+        Canary::SkipNdbReapTrie,
+        Canary::SkipNdbCkSync,
+        Canary::HotPathHeapAlloc,
+    ];
+
+    /// All 40 planted fault canaries (25 v1 + 15 v2).
     pub const ALL: &'static [Canary] = &[
         Canary::SkipDataSync,
         Canary::ReuseActivePage,
@@ -68,6 +119,22 @@ impl Canary {
         Canary::SkipNdbReapTrie,
         Canary::SkipNdbCkSync,
         Canary::HotPathHeapAlloc,
+        // v2 canaries
+        Canary::SkipReadValidation,
+        Canary::SkipRogueSloadMaterialize,
+        Canary::DropDeltaFold,
+        Canary::WrongLanePinning,
+        Canary::BypassL1Bloom,
+        Canary::SkipTip5ExpirySweep,
+        Canary::CorruptL1BlockCrc,
+        Canary::WrongCompactDirLookup,
+        Canary::EpochDropEarly,
+        Canary::SkipShardedReplayCheck,
+        Canary::BreakRingPtrOrder,
+        Canary::WrongBlake3LeafOrder,
+        Canary::SkipBlake3ParentRehash,
+        Canary::WrongDelayedRootLag,
+        Canary::CorruptSubpageCrc,
     ];
 
     pub fn name(self) -> &'static str {
@@ -98,6 +165,21 @@ impl Canary {
             Self::SkipNdbReapTrie => "skip-ndb-reap-trie",
             Self::SkipNdbCkSync => "skip-ndb-ck-sync",
             Self::HotPathHeapAlloc => "hot-path-heap-alloc",
+            Self::SkipReadValidation => "skip-read-validation",
+            Self::SkipRogueSloadMaterialize => "skip-rogue-sload-materialize",
+            Self::DropDeltaFold => "drop-delta-fold",
+            Self::WrongLanePinning => "wrong-lane-pinning",
+            Self::BypassL1Bloom => "bypass-l1-bloom",
+            Self::SkipTip5ExpirySweep => "skip-tip5-expiry-sweep",
+            Self::CorruptL1BlockCrc => "corrupt-l1-block-crc",
+            Self::WrongCompactDirLookup => "wrong-compact-dir-lookup",
+            Self::EpochDropEarly => "epoch-drop-early",
+            Self::SkipShardedReplayCheck => "skip-sharded-replay-check",
+            Self::BreakRingPtrOrder => "break-ring-ptr-order",
+            Self::WrongBlake3LeafOrder => "wrong-blake3-leaf-order",
+            Self::SkipBlake3ParentRehash => "skip-blake3-parent-rehash",
+            Self::WrongDelayedRootLag => "wrong-delayed-root-lag",
+            Self::CorruptSubpageCrc => "corrupt-subpage-crc",
         }
     }
 
@@ -134,6 +216,29 @@ impl Canary {
             skip_ndb_ck_sync: self == Self::SkipNdbCkSync,
         }
     }
+
+    pub fn mv_canaries(self) -> MvCanaries {
+        MvCanaries {
+            skip_read_validation: self == Self::SkipReadValidation,
+            skip_rogue_sload_materialize: self == Self::SkipRogueSloadMaterialize,
+            drop_delta_fold: self == Self::DropDeltaFold,
+        }
+    }
+
+    pub fn sharded_ndb_canaries(self) -> ShardedNonceCanaries {
+        ShardedNonceCanaries {
+            epoch_drop_early: self == Self::EpochDropEarly,
+            skip_replay_check: self == Self::SkipShardedReplayCheck,
+            break_ring_ptr_order: self == Self::BreakRingPtrOrder,
+        }
+    }
+
+    pub fn blake3_canaries(self) -> Blake3Canaries {
+        Blake3Canaries {
+            wrong_leaf_order: self == Self::WrongBlake3LeafOrder,
+            skip_parent_rehash: self == Self::SkipBlake3ParentRehash,
+        }
+    }
 }
 
 /// Startup resource budget for a `TempoDb` instance (100% static allocation after open).
@@ -166,6 +271,7 @@ pub struct Config {
     pub ndb_checkpoint_interval: u64,
     pub max_prefetch_batch: usize,
     pub max_slice_merge_entries: usize,
+    pub fork_policy: ForkPolicy,
     pub canary: Canary,
 }
 
@@ -200,6 +306,7 @@ impl Config {
             ndb_checkpoint_interval: 5,
             max_prefetch_batch: 64,
             max_slice_merge_entries: 1024,
+            fork_policy: ForkPolicy::mainnet_today(),
             canary: Canary::None,
         }
     }
@@ -234,6 +341,7 @@ impl Config {
             ndb_checkpoint_interval: 32,
             max_prefetch_batch: 1024,
             max_slice_merge_entries: 16384,
+            fork_policy: ForkPolicy::mainnet_today(),
             canary: Canary::None,
         }
     }

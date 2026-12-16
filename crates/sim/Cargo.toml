@@ -12,6 +12,7 @@ tempodb-wal = { path = "../wal" }
 tempodb-hot = { path = "../hot" }
 tempodb-r3 = { path = "../r3" }
 tempodb-ndb = { path = "../ndb" }
+tempodb-mvcc = { path = "../mvcc" }
 tempodb-engine = { path = "../engine" }
 
 [lints]

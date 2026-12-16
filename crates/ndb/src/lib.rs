@@ -2,9 +2,16 @@
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
 
 pub mod machine;
+pub mod sharded;
 pub mod table;
 
 pub use machine::{NDB_CK_MAGIC, NonceDb, NonceDbCanaries, NonceDbState};
+pub use sharded::{
+    BlockNonceStats, DEFAULT_EPOCH_BUCKETS, ExpiringNonceTx, NDB_SHARDS, NonceCheckOutcome,
+    SHARDED_SNAPSHOT_MAGIC, SHARDED_SNAPSHOT_VERSION, ShardedNonceCanaries, ShardedNonceConfig,
+    ShardedNonceDb, T11_RING_PTR_SLOT, T11RingEntry, shard_of_hash, t11_ring_slot_key,
+    t11_seen_slot_key,
+};
 pub use table::{NonceEntry, NonceTable};
 
 #[cfg(test)]

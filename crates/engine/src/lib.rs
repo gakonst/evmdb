@@ -6,6 +6,7 @@ pub mod config;
 pub mod db;
 pub mod read_pipeline;
 pub mod sharded;
+pub mod v2;
 
 pub use compaction::{CompactionMachine, CompactionState, CompactionStats};
 pub use config::{Canary, Config};
@@ -14,6 +15,7 @@ pub use read_pipeline::{ReadPipeline, ReadPipelineState, ReadStats};
 #[cfg(target_os = "linux")]
 pub use sharded::run_sharded_nvme_cold_benchmark;
 pub use sharded::{ShardedColdConfig, ShardedColdReport};
+pub use v2::{ShardedBlockReport, ShardedDbConfig, ShardedTempoDb, ShardedTxSpec};
 
 #[cfg(test)]
 mod tests {

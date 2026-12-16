@@ -1,7 +1,7 @@
 use tempodb_engine::Canary;
 use tempodb_primitives::CountingAllocator;
 use tempodb_sim_lib::{
-    run_all_canaries, run_scale_check, run_seed, test_canary, verify_determinism,
+    run_all_canaries, run_scale_check, run_seed, run_v2_rungs_dst, test_canary, verify_determinism,
 };
 
 #[global_allocator]
@@ -15,6 +15,7 @@ fn main() {
     let mut do_canaries = false;
     let mut one_canary: Option<Canary> = None;
     let mut do_scale = false;
+    let mut do_v2 = false;
 
     let mut i = 1usize;
     while i < args.len() {
@@ -47,9 +48,14 @@ fn main() {
                 do_scale = true;
                 i += 1;
             }
+            "--v2" => {
+                do_v2 = true;
+                i += 1;
+            }
             "--all" => {
                 do_canaries = true;
                 do_scale = true;
+                do_v2 = true;
                 i += 1;
             }
             _ => {
@@ -61,7 +67,7 @@ fn main() {
     if let Some(c) = one_canary {
         let r = test_canary(c);
         println!(
-            "canary {:24} -> {} ({})",
+            "canary {:28} -> {} ({})",
             r.canary.name(),
             if r.caught { "CAUGHT" } else { "SURVIVED" },
             r.reason
@@ -135,13 +141,45 @@ fn main() {
         }
     }
 
+    if do_v2 {
+        let vt0 = std::time::Instant::now();
+        let v2_seeds = seeds.clamp(1, 10);
+        match run_v2_rungs_dst(v2_seeds, blocks) {
+            Ok(vr) => {
+                println!(
+                    "V2 DST PASS: {}/{} seeds x {} rungs, {} blocks, {} txs ({} nonces rejected), {} aborts, {} folds, {} rogue-mat, {} L1-flushes ({} TIP-5 expired), {} L2-merges, {} crash-recoveries, {} fork-switches, {} hot-path allocs, T=1==T=4/16 bit-exact 100% ({:.2?})",
+                    vr.seeds_run,
+                    vr.seeds_run,
+                    vr.rungs_tested,
+                    vr.total_blocks,
+                    vr.total_txs_accepted,
+                    vr.total_nonces_rejected,
+                    vr.total_aborts,
+                    vr.total_delta_folds,
+                    vr.total_rogue_materializations,
+                    vr.total_l1_flushes,
+                    vr.total_l1_expired_dropped,
+                    vr.total_l2_merges,
+                    vr.total_crashes_recovered,
+                    vr.fork_switches_verified,
+                    vr.hot_path_allocs,
+                    vt0.elapsed()
+                );
+            }
+            Err(e) => {
+                eprintln!("V2 DST FAIL: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
+
     if do_canaries {
         let ct0 = std::time::Instant::now();
         let results = run_all_canaries();
         let mut survived = 0usize;
         for r in &results {
             let tag = if r.caught { "KILLED  " } else { "SURVIVED" };
-            println!("  [{tag}] {:24} ({})", r.canary.name(), r.reason);
+            println!("  [{tag}] {:28} ({})", r.canary.name(), r.reason);
             if !r.caught {
                 survived += 1;
             }

@@ -9,6 +9,7 @@ dependencies = [
  "tempodb-engine",
  "tempodb-hot",
  "tempodb-io",
+ "tempodb-mvcc",
  "tempodb-ndb",
  "tempodb-pages",
  "tempodb-primitives",
@@ -22,6 +23,7 @@ version = "0.1.0"
 dependencies = [
  "tempodb-hot",
  "tempodb-io",
+ "tempodb-mvcc",
  "tempodb-ndb",
  "tempodb-pages",
  "tempodb-primitives",
@@ -38,6 +40,13 @@ dependencies = [
 
 [[package]]
 name = "tempodb-io"
+version = "0.1.0"
+dependencies = [
+ "tempodb-primitives",
+]
+
+[[package]]
+name = "tempodb-mvcc"
 version = "0.1.0"
 dependencies = [
  "tempodb-primitives",
@@ -87,6 +96,7 @@ dependencies = [
  "tempodb-engine",
  "tempodb-hot",
  "tempodb-io",
+ "tempodb-mvcc",
  "tempodb-ndb",
  "tempodb-pages",
  "tempodb-primitives",
