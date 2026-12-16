@@ -1,0 +1,13 @@
+[package]
+name = "tempodb-sim"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+tempodb-primitives = { path = "../../crates/primitives" }
+tempodb-engine = { path = "../../crates/engine" }
+tempodb-sim-lib = { path = "../../crates/sim" }
+
+[lints]
+workspace = true

@@ -1,0 +1,11 @@
+[package]
+name = "tempodb-hot"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+tempodb-primitives = { path = "../primitives" }
+
+[lints]
+workspace = true

@@ -1,0 +1,12 @@
+[package]
+name = "tempodb-wal"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+tempodb-primitives = { path = "../primitives" }
+tempodb-io = { path = "../io" }
+
+[lints]
+workspace = true

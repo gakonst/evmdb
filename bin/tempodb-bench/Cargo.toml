@@ -1,0 +1,18 @@
+[package]
+name = "tempodb-bench"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+tempodb-primitives = { path = "../../crates/primitives" }
+tempodb-io = { path = "../../crates/io" }
+tempodb-pages = { path = "../../crates/pages" }
+tempodb-wal = { path = "../../crates/wal" }
+tempodb-hot = { path = "../../crates/hot" }
+tempodb-r3 = { path = "../../crates/r3" }
+tempodb-ndb = { path = "../../crates/ndb" }
+tempodb-engine = { path = "../../crates/engine" }
+
+[lints]
+workspace = true

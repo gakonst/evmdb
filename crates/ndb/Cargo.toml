@@ -1,0 +1,14 @@
+[package]
+name = "tempodb-ndb"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+tempodb-primitives = { path = "../primitives" }
+tempodb-io = { path = "../io" }
+tempodb-wal = { path = "../wal" }
+tempodb-r3 = { path = "../r3" }
+
+[lints]
+workspace = true

@@ -1,0 +1,43 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/primitives",
+    "crates/io",
+    "crates/pages",
+    "crates/wal",
+    "crates/hot",
+    "crates/r3",
+    "crates/ndb",
+    "crates/engine",
+    "crates/sim",
+    "bin/tempodb-sim",
+    "bin/tempodb-bench",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "warn"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+print_stdout = "allow"
+print_stderr = "allow"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+debug = "line-tables-only"
+
+[profile.bench]
+inherits = "release"

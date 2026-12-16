@@ -1,0 +1,18 @@
+[package]
+name = "tempodb-sim-lib"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+tempodb-primitives = { path = "../primitives" }
+tempodb-io = { path = "../io" }
+tempodb-pages = { path = "../pages" }
+tempodb-wal = { path = "../wal" }
+tempodb-hot = { path = "../hot" }
+tempodb-r3 = { path = "../r3" }
+tempodb-ndb = { path = "../ndb" }
+tempodb-engine = { path = "../engine" }
+
+[lints]
+workspace = true
