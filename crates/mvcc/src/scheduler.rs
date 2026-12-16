@@ -476,7 +476,11 @@ pub struct ConflictScheduler {
     tx_status: Box<[AtomicU8]>,
     pinned_lanes: Vec<Vec<u32>>,
     parallel_txs: Vec<u32>,
-    dag_waves: Vec<Vec<u32>>,
+    dag_tx_wave: Box<[u32]>,
+    dag_wave_counts: Box<[u32]>,
+    dag_wave_offsets: Box<[u32]>,
+    dag_wave_txs: Box<[u32]>,
+    dag_max_wave_len: usize,
     dag_table: DagKeyTable,
     reexec_queue: Vec<u32>,
     lane_stats: LaneStats,
@@ -520,7 +524,11 @@ impl ConflictScheduler {
             tx_status: tx_status.into_boxed_slice(),
             pinned_lanes,
             parallel_txs: Vec::with_capacity(max_txs),
-            dag_waves: Vec::with_capacity(64),
+            dag_tx_wave: vec![0u32; max_txs].into_boxed_slice(),
+            dag_wave_counts: vec![0u32; max_txs].into_boxed_slice(),
+            dag_wave_offsets: vec![0u32; max_txs + 1].into_boxed_slice(),
+            dag_wave_txs: vec![0u32; max_txs].into_boxed_slice(),
+            dag_max_wave_len: 0,
             dag_table: DagKeyTable::new(config.dag_key_table_capacity),
             reexec_queue: Vec::with_capacity(max_txs),
             lane_stats: LaneStats::default(),
@@ -601,9 +609,7 @@ impl ConflictScheduler {
             lane.clear();
         }
         self.parallel_txs.clear();
-        for w in &mut self.dag_waves {
-            w.clear();
-        }
+        self.dag_max_wave_len = 0;
 
         let all_exact = n > 0 && hints[..n].iter().all(|h| h.hint.exact);
         self.use_static_dag = all_exact || (policy.enforced_access_lists && n > 0);
@@ -645,10 +651,8 @@ impl ConflictScheduler {
                 }
 
                 let w_usize = wave as usize;
-                while self.dag_waves.len() <= w_usize {
-                    self.dag_waves.push(Vec::with_capacity(64));
-                }
-                self.dag_waves[w_usize].push(pos as u32);
+                self.dag_tx_wave[pos] = wave;
+                self.dag_wave_counts[w_usize] += 1;
                 if w_usize + 1 > max_wave {
                     max_wave = w_usize + 1;
                 }
@@ -671,15 +675,34 @@ impl ConflictScheduler {
                                 slot.last_delta_wave = wave;
                                 slot.has_delta = true;
                             }
-                        } else {
-                            if !slot.has_writer || wave > slot.last_writer_wave {
-                                slot.last_writer_wave = wave;
-                                slot.has_writer = true;
-                            }
+                        } else if !slot.has_writer || wave > slot.last_writer_wave {
+                            slot.last_writer_wave = wave;
+                            slot.has_writer = true;
                         }
                     }
                 }
             }
+
+            let mut offset = 0u32;
+            let mut max_wave_len = 0usize;
+            for w in 0..max_wave {
+                let count = self.dag_wave_counts[w];
+                if (count as usize) > max_wave_len {
+                    max_wave_len = count as usize;
+                }
+                self.dag_wave_offsets[w] = offset;
+                self.dag_wave_counts[w] = offset;
+                offset += count;
+            }
+            self.dag_wave_offsets[max_wave] = offset;
+            for pos in 0..n {
+                let w = self.dag_tx_wave[pos] as usize;
+                let dst = self.dag_wave_counts[w] as usize;
+                self.dag_wave_txs[dst] = pos as u32;
+                self.dag_wave_counts[w] = (dst + 1) as u32;
+            }
+            self.dag_wave_counts[..max_wave].fill(0);
+            self.dag_max_wave_len = max_wave_len;
 
             self.lane_stats = LaneStats {
                 pinned_lanes: 0,
@@ -865,12 +888,15 @@ impl ConflictScheduler {
 
         if self.use_static_dag {
             let num_waves = lane_stats.dag_waves;
-            let waves = &self.dag_waves[..num_waves];
-            let max_wave_len = waves.iter().map(Vec::len).max().unwrap_or(0);
+            let wave_offsets = &self.dag_wave_offsets[..=num_waves];
+            let wave_txs = &self.dag_wave_txs;
+            let max_wave_len = self.dag_max_wave_len;
 
             if max_wave_len < 32 {
                 let mut empty_rs = Vec::new();
-                for wave in waves {
+                for wave_idx in 0..num_waves {
+                    let wave = &wave_txs
+                        [wave_offsets[wave_idx] as usize..wave_offsets[wave_idx + 1] as usize];
                     for &pos_u32 in wave {
                         let pos = pos_u32 as usize;
                         let mut ctx = TxContext {
@@ -898,7 +924,9 @@ impl ConflictScheduler {
                 let run_worker = |worker_id: usize| {
                     let guard = BarrierCancelGuard::new(barrier_ref);
                     let mut empty_rs = Vec::new();
-                    for (wave_idx, wave) in waves.iter().enumerate() {
+                    for wave_idx in 0..num_waves {
+                        let wave = &wave_txs
+                            [wave_offsets[wave_idx] as usize..wave_offsets[wave_idx + 1] as usize];
                         let wlen = wave.len();
                         if wlen == 0 {
                             continue;
@@ -942,8 +970,13 @@ impl ConflictScheduler {
                                 }
                             }
                         }
-                        let need_barrier = wave_idx + 1 < num_waves
-                            && (wlen >= 32 || waves[wave_idx + 1].len() >= 32);
+                        let next_wlen = if wave_idx + 1 < num_waves {
+                            (wave_offsets[wave_idx + 2] - wave_offsets[wave_idx + 1]) as usize
+                        } else {
+                            0
+                        };
+                        let need_barrier =
+                            wave_idx + 1 < num_waves && (wlen >= 32 || next_wlen >= 32);
                         if need_barrier
                             && !barrier_ref.wait(|| cursor_ref.store(0, Ordering::Relaxed))
                         {
