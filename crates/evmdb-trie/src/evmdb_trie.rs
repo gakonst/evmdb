@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use tempodb_primitives::{
     Account, Address, BlockNum, EMPTY_ROOT_HASH, Epoch, Error, H256, Result, RlpBuf, SlotKey,
@@ -22,6 +23,9 @@ const LEAF_ENTRY_RAM_BYTES: usize = 240;
 const SLOT_ENTRY_RAM_BYTES: usize = 96;
 /// Approximate RAM bytes accounted for a live R3Shard slab frame.
 const LIVE_SHARD_BASE_RAM_BYTES: usize = 4096;
+/// Minimum dirty slot count for a single contract to run with internal 16-shard
+/// `WorkerPool` parallelism instead of the multi-contract parallel Phase 4 batch.
+const MEGA_STORAGE_SLOT_THRESHOLD: usize = 2048;
 
 /// Compact 35-byte RLP-encoded Ethereum storage slot value (RLP of U256 is at most 33 bytes).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,6 +84,38 @@ impl SlotVal {
             bytes,
             len: self.len,
         }
+    }
+}
+
+/// Zero-overhead adapter allowing storage mutation paths to consume either raw `U256`
+/// values directly (zero-copy from `CoalescedDelta`, deferring RLP encoding into parallel
+/// workers) or pre-encoded `SlotVal` values (from `apply_undo`).
+trait SlotUpdateVal: Copy + Sync {
+    fn is_delete(self) -> bool;
+    fn to_slot_val(self) -> SlotVal;
+}
+
+impl SlotUpdateVal for SlotVal {
+    #[inline]
+    fn is_delete(self) -> bool {
+        self.is_empty()
+    }
+
+    #[inline]
+    fn to_slot_val(self) -> SlotVal {
+        self
+    }
+}
+
+impl SlotUpdateVal for U256 {
+    #[inline]
+    fn is_delete(self) -> bool {
+        self.is_zero()
+    }
+
+    #[inline]
+    fn to_slot_val(self) -> SlotVal {
+        SlotVal::encode_u256(&self)
     }
 }
 
@@ -1137,8 +1173,8 @@ struct CoalescedDelta {
     destroyed: HashSet<H256>,
     /// Hashed address -> Option<Account> (last write wins).
     accounts: HashMap<H256, Option<Account>>,
-    /// Hashed address -> (Hashed slot -> compact 35-byte SlotVal; EMPTY means delete).
-    storage: HashMap<H256, HashMap<H256, SlotVal>>,
+    /// Hashed address -> (Hashed slot -> U256; U256::ZERO means delete).
+    storage: HashMap<H256, HashMap<H256, U256>>,
 }
 
 impl CoalescedDelta {
@@ -1163,8 +1199,7 @@ impl CoalescedDelta {
                     .entry(*addr)
                     .or_insert_with(|| keccak256(addr.as_bytes()));
                 let hs = keccak256(slot.as_be_bytes());
-                let sv = SlotVal::encode_u256(val);
-                out.storage.entry(ha).or_default().insert(hs, sv);
+                out.storage.entry(ha).or_default().insert(hs, *val);
             }
         }
         Ok(out)
@@ -1183,8 +1218,7 @@ impl CoalescedDelta {
             out.accounts.insert(h, acc_opt);
         }
         for &(ha, hs, val) in &delta.storage {
-            let sv = SlotVal::encode_u256(&val);
-            out.storage.entry(ha).or_default().insert(hs, sv);
+            out.storage.entry(ha).or_default().insert(hs, val);
         }
         Ok(out)
     }
@@ -1606,12 +1640,12 @@ impl<B: MerkleSlabBackend> EvmdbTrie<B> {
                             }
                         }
                     } else {
-                        for (&hs, lv) in slots {
+                        for (&hs, val) in slots {
                             let sn0 = hs.nibble(0);
                             if matches!(buckets[sn0 as usize], StorageBucket::Blinded { .. }) {
                                 large_storage_buckets_to_reveal.insert((ha, sn0));
                             }
-                            if lv.is_empty() {
+                            if val.is_zero() {
                                 // Check for branch collapse on delete.
                                 let non_empty = buckets
                                     .iter()
@@ -2064,6 +2098,34 @@ impl<B: MerkleSlabBackend> EvmdbTrie<B> {
         Ok(root)
     }
 
+    /// Apply a pre-hashed block delta directly by moving the pre-coalesced `storage` map
+    /// (zero slot copying) with batched cold reveal, parallel storage + account hashing,
+    /// and CLOCK RAM enforcement.
+    pub fn apply_prehashed_direct_delta(
+        &mut self,
+        block_num: BlockNum,
+        accounts: &[(H256, Option<Account>)],
+        destroyed: &[H256],
+        storage: std::collections::HashMap<H256, std::collections::HashMap<H256, U256>>,
+    ) -> Result<H256> {
+        if accounts.is_empty() && destroyed.is_empty() && storage.is_empty() {
+            return self.state_root();
+        }
+        let mut coalesced = CoalescedDelta {
+            destroyed: HashSet::with_capacity(destroyed.len()),
+            accounts: HashMap::with_capacity(accounts.len()),
+            storage,
+        };
+        for &h in destroyed {
+            coalesced.destroyed.insert(h);
+        }
+        for &(h, acc_opt) in accounts {
+            coalesced.accounts.insert(h, acc_opt);
+        }
+        let (root, _) = self.apply_coalesced_internal(block_num, &coalesced, false, true)?;
+        Ok(root)
+    }
+
     /// Apply a block `StateDelta` and return both the exact Ethereum MPT `state_root`
     /// and an `UndoDelta` capable of rolling back this block in O(dirty).
     pub fn apply_delta_with_undo(
@@ -2163,21 +2225,22 @@ impl<B: MerkleSlabBackend> EvmdbTrie<B> {
             self.wipe_storage_trie(ha);
         }
 
-        // Phase 4: Apply storage slot mutations and recompute affected storage roots.
-        let mut updated_storage_roots: HashMap<H256, H256> =
-            HashMap::with_capacity(coalesced.storage.len());
-        for (&ha, slot_map) in &coalesced.storage {
-            if capture_undo && !coalesced.destroyed.contains(&ha) {
-                let mut prior_slots = Vec::with_capacity(slot_map.len());
-                for &hs in slot_map.keys() {
-                    let prev = self.lookup_resident_slot_leaf(&ha, &hs);
-                    prior_slots.push((hs, prev));
+        // Phase 4: Capture prior storage slots for undo (if requested), then apply
+        // storage slot mutations and recompute affected storage roots in parallel.
+        if capture_undo {
+            for (&ha, slot_map) in &coalesced.storage {
+                if !coalesced.destroyed.contains(&ha) {
+                    let mut prior_slots = Vec::with_capacity(slot_map.len());
+                    for &hs in slot_map.keys() {
+                        let prev = self.lookup_resident_slot_leaf(&ha, &hs);
+                        prior_slots.push((hs, prev));
+                    }
+                    undo.prior_storage.push((ha, prior_slots));
                 }
-                undo.prior_storage.push((ha, prior_slots));
             }
-            let new_sr = self.apply_storage_mutations(ha, slot_map, epoch)?;
-            updated_storage_roots.insert(ha, new_sr);
         }
+        let updated_storage_roots =
+            self.apply_phase4_storage_mutations(&coalesced.storage, epoch)?;
 
         // Phase 5+6: Collect final per-shard account mutations, then run 16-shard parallel
         // upsert + bucket update + AVX-512F Keccak-256 compute_root in ONE WorkerPool pass!
@@ -2579,7 +2642,7 @@ impl<B: MerkleSlabBackend> EvmdbTrie<B> {
         for (ha, slots) in &undo.prior_storage {
             let m = fake.storage.entry(*ha).or_default();
             for &(hs, _) in slots {
-                m.insert(hs, SlotVal::EMPTY);
+                m.insert(hs, U256::ZERO);
             }
         }
         let touched = fake.all_touched_accounts();
@@ -2673,10 +2736,207 @@ impl<B: MerkleSlabBackend> EvmdbTrie<B> {
         }
     }
 
-    fn apply_storage_mutations(
+    /// Phase 4: Apply storage slot mutations across all touched contracts and compute
+    /// their updated storage roots.
+    ///
+    /// Mega-contracts (`>= MEGA_STORAGE_SLOT_THRESHOLD` dirty slots) and any contract
+    /// requiring cold bucket reveal fallback run via `apply_storage_mutations` (full
+    /// 16-shard `WorkerPool` parallelism per contract). All remaining resident/new
+    /// contracts (`>= 2` contracts with `< MEGA_STORAGE_SLOT_THRESHOLD` dirty slots)
+    /// execute IN PARALLEL across `self.pool` in ONE dispatch via `AtomicUsize`
+    /// work-stealing (sorted descending by estimated work) with ZERO nested pool calls.
+    fn apply_phase4_storage_mutations(
+        &mut self,
+        storage: &HashMap<H256, HashMap<H256, U256>>,
+        epoch: Epoch,
+    ) -> Result<HashMap<H256, H256>> {
+        let mut updated_storage_roots: HashMap<H256, H256> =
+            HashMap::with_capacity(storage.len());
+
+        if storage.len() < 2 || self.pool.num_threads() <= 1 {
+            for (&ha, slot_map) in storage {
+                let new_sr = self.apply_storage_mutations(ha, slot_map, epoch)?;
+                updated_storage_roots.insert(ha, new_sr);
+            }
+            return Ok(updated_storage_roots);
+        }
+
+        let mut mega_or_fallback: Vec<(H256, &HashMap<H256, U256>)> = Vec::new();
+        let mut parallel_candidates: Vec<(H256, &HashMap<H256, U256>, usize)> =
+            Vec::with_capacity(storage.len());
+
+        for (&ha, slot_map) in storage {
+            if slot_map.is_empty() {
+                updated_storage_roots.insert(ha, self.current_storage_root_cached(&ha));
+                continue;
+            }
+            if slot_map.len() >= MEGA_STORAGE_SLOT_THRESHOLD {
+                mega_or_fallback.push((ha, slot_map));
+                continue;
+            }
+            match self.storage_tries.get(&ha) {
+                None => {
+                    parallel_candidates.push((ha, slot_map, slot_map.len()));
+                }
+                Some(StorageTrieEntry::ResidentSmall { leaves, .. }) => {
+                    parallel_candidates.push((ha, slot_map, leaves.len() + slot_map.len()));
+                }
+                Some(StorageTrieEntry::ResidentLarge { buckets, .. }) => {
+                    let any_blinded = buckets
+                        .iter()
+                        .any(|b| matches!(b, StorageBucket::Blinded { .. }));
+                    let touched_blinded = any_blinded
+                        && slot_map.keys().any(|hs| {
+                            matches!(buckets[hs.nibble(0) as usize], StorageBucket::Blinded { .. })
+                        });
+                    if touched_blinded {
+                        mega_or_fallback.push((ha, slot_map));
+                    } else {
+                        parallel_candidates.push((ha, slot_map, slot_map.len()));
+                    }
+                }
+                Some(StorageTrieEntry::Blinded { .. }) => {
+                    mega_or_fallback.push((ha, slot_map));
+                }
+            }
+        }
+
+        // Mega-contracts (>= 2048 dirty slots) get full 16-shard WorkerPool parallelism;
+        // rare blinded-bucket fallbacks use the full StorageBucketReveal path.
+        for (ha, slot_map) in mega_or_fallback {
+            let new_sr = self.apply_storage_mutations(ha, slot_map, epoch)?;
+            updated_storage_roots.insert(ha, new_sr);
+        }
+
+        if parallel_candidates.is_empty() {
+            return Ok(updated_storage_roots);
+        }
+        if parallel_candidates.len() == 1 {
+            let (ha, slot_map, _) = parallel_candidates[0];
+            let new_sr = self.apply_storage_mutations(ha, slot_map, epoch)?;
+            updated_storage_roots.insert(ha, new_sr);
+            return Ok(updated_storage_roots);
+        }
+
+        // LPT scheduling: sort descending by estimated work so the largest remaining
+        // contracts are claimed first while other workers dynamically steal smaller ones.
+        parallel_candidates.sort_unstable_by(|a, b| b.2.cmp(&a.2));
+
+        let mut jobs: Vec<ParallelStorageJob<'_, U256>> =
+            Vec::with_capacity(parallel_candidates.len());
+        for (ha, slot_map, _) in parallel_candidates {
+            let entry = self.storage_tries.remove(&ha);
+            jobs.push(ParallelStorageJob {
+                ha,
+                slot_map,
+                entry,
+                result: Ok(InlineStorageOutcome::EMPTY),
+            });
+        }
+
+        let job_count = jobs.len();
+        let worker_count = self.pool.num_threads().min(job_count);
+        let large_storage_threshold = self.config.large_storage_threshold;
+        let next_idx = AtomicUsize::new(0);
+        let mut worker_stats: Vec<R3Stats> = vec![R3Stats::default(); worker_count];
+
+        struct SyncPtr<T>(*mut T);
+        // SAFETY: `next_idx.fetch_add(1)` assigns each job index to at most one worker,
+        // and each worker writes strictly to its own `worker_stats[w]` slot.
+        unsafe impl<T: Send> Sync for SyncPtr<T> {}
+        impl<T> SyncPtr<T> {
+            #[inline]
+            fn ptr(&self) -> *mut T {
+                self.0
+            }
+        }
+
+        let jobs_ptr = SyncPtr(jobs.as_mut_ptr());
+        let stats_ptr = SyncPtr(worker_stats.as_mut_ptr());
+
+        // ZERO nested self.pool calls inside this worker closure!
+        self.pool.execute_n(worker_count, |w, _nw| {
+            let mut small_scratch: Option<ParallelR3> = None;
+            loop {
+                let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                if idx >= job_count {
+                    break;
+                }
+                // SAFETY: `idx` is uniquely claimed by this worker via atomic fetch_add and < job_count.
+                let job = unsafe { &mut *jobs_ptr.ptr().add(idx) };
+                job.result = apply_storage_entry_inline(
+                    &mut job.entry,
+                    job.slot_map,
+                    epoch,
+                    large_storage_threshold,
+                    &mut small_scratch,
+                );
+            }
+            if let Some(scratch) = small_scratch {
+                // SAFETY: Worker ID `w` is unique in `0..worker_count`.
+                let stats_slot = unsafe { &mut *stats_ptr.ptr().add(w) };
+                *stats_slot = scratch.total_stats();
+            }
+        });
+
+        for st in worker_stats {
+            add_r3_stats(&mut self.cumulative_r3_stats, st);
+        }
+
+        let mut first_err: Option<Error> = None;
+        for job in jobs {
+            match job.result {
+                Ok(outcome) => {
+                    if !self.reveal_cache.is_empty() {
+                        if outcome.invalidate_full_scope {
+                            self.reveal_cache.invalidate_scope(&job.ha.0);
+                        } else if outcome.touched_shard_mask != 0 {
+                            for s in 0..16u8 {
+                                if (outcome.touched_shard_mask & (1u16 << s)) != 0 {
+                                    self.reveal_cache.invalidate_overlapping(
+                                        &job.ha.0,
+                                        PrefixNibbles::from_one_nibble(s),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    if outcome.wrote_non_empty {
+                        self.pending_storage_tombstones.remove(&job.ha);
+                    }
+                    if outcome.is_now_empty {
+                        if let Some(StorageTrieEntry::ResidentLarge { r3, .. }) = job.entry {
+                            add_r3_stats(&mut self.cumulative_r3_stats, r3.total_stats());
+                        }
+                        if !self.backend.list_scope_entries(&job.ha.0).is_empty() {
+                            self.pending_storage_tombstones.insert(job.ha);
+                        }
+                    } else if let Some(entry) = job.entry {
+                        self.storage_tries.insert(job.ha, entry);
+                    }
+                    updated_storage_roots.insert(job.ha, outcome.new_root);
+                }
+                Err(e) => {
+                    if let Some(entry) = job.entry {
+                        self.storage_tries.insert(job.ha, entry);
+                    }
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+            }
+        }
+
+        if let Some(e) = first_err {
+            return Err(e);
+        }
+        Ok(updated_storage_roots)
+    }
+
+    fn apply_storage_mutations<V: SlotUpdateVal>(
         &mut self,
         ha: H256,
-        slot_map: &HashMap<H256, SlotVal>,
+        slot_map: &HashMap<H256, V>,
         epoch: Epoch,
     ) -> Result<H256> {
         if slot_map.is_empty() {
@@ -2684,7 +2944,7 @@ impl<B: MerkleSlabBackend> EvmdbTrie<B> {
         }
 
         // Remove from pending tombstones if non-empty slots are being written.
-        let has_non_empty = slot_map.values().any(|v| !v.is_empty());
+        let has_non_empty = slot_map.values().any(|v| !v.is_delete());
         if has_non_empty {
             self.pending_storage_tombstones.remove(&ha);
         }
@@ -2729,7 +2989,8 @@ impl<B: MerkleSlabBackend> EvmdbTrie<B> {
                 clock_ref,
                 last_epoch,
             } => {
-                for (&hs, &sv) in slot_map {
+                for (&hs, &val) in slot_map {
+                    let sv = val.to_slot_val();
                     if sv.is_empty() {
                         leaves.remove(&hs);
                     } else {
@@ -2763,10 +3024,15 @@ impl<B: MerkleSlabBackend> EvmdbTrie<B> {
             } => {
                 // Partition dirty slots across the 16 shards using compact 35-byte SlotVal
                 // so upsert + bucket update + hash execute IN PARALLEL across all 16 shards!
+                let est_per_shard = if slot_map.len() >= 64 {
+                    slot_map.len() / 16 + 4
+                } else {
+                    0
+                };
                 let mut shard_updates: [Vec<(H256, SlotVal)>; 16] =
-                    core::array::from_fn(|_| Vec::new());
-                for (&hs, &sv) in slot_map {
-                    shard_updates[hs.nibble(0) as usize].push((hs, sv));
+                    core::array::from_fn(|_| Vec::with_capacity(est_per_shard));
+                for (&hs, &val) in slot_map {
+                    shard_updates[hs.nibble(0) as usize].push((hs, val.to_slot_val()));
                 }
 
                 let mut any_blinded_touched = false;
@@ -4254,10 +4520,591 @@ fn combine_top_shard_hashes(shard_hashes: &[Option<H256>; 16]) -> H256 {
     keccak256(out.as_slice())
 }
 
+#[derive(Debug, Clone, Copy)]
+struct InlineStorageOutcome {
+    new_root: H256,
+    is_now_empty: bool,
+    wrote_non_empty: bool,
+    invalidate_full_scope: bool,
+    touched_shard_mask: u16,
+}
+
+impl InlineStorageOutcome {
+    const EMPTY: Self = Self {
+        new_root: EMPTY_ROOT_HASH,
+        is_now_empty: false,
+        wrote_non_empty: false,
+        invalidate_full_scope: false,
+        touched_shard_mask: 0,
+    };
+}
+
+struct ParallelStorageJob<'a, V: SlotUpdateVal> {
+    ha: H256,
+    slot_map: &'a HashMap<H256, V>,
+    entry: Option<StorageTrieEntry>,
+    result: Result<InlineStorageOutcome>,
+}
+
+/// Apply all slot mutations for a single disjoint contract storage trie strictly inline
+/// on the calling worker thread (ZERO `WorkerPool` calls — safe to invoke inside
+/// `WorkerPool::execute_n` without any deadlock risk).
+fn apply_storage_entry_inline<V: SlotUpdateVal>(
+    entry_opt: &mut Option<StorageTrieEntry>,
+    slot_map: &HashMap<H256, V>,
+    epoch: Epoch,
+    large_storage_threshold: usize,
+    small_scratch: &mut Option<ParallelR3>,
+) -> Result<InlineStorageOutcome> {
+    if slot_map.is_empty() {
+        let cur_root = entry_opt
+            .as_ref()
+            .map(StorageTrieEntry::storage_root_cached)
+            .unwrap_or(EMPTY_ROOT_HASH);
+        return Ok(InlineStorageOutcome {
+            new_root: cur_root,
+            ..InlineStorageOutcome::EMPTY
+        });
+    }
+
+    if entry_opt.is_none() {
+        let has_non_empty = slot_map.values().any(|v| !v.is_delete());
+        if !has_non_empty {
+            return Ok(InlineStorageOutcome::EMPTY);
+        }
+        if slot_map.len() >= large_storage_threshold {
+            let init_cap = (slot_map.len() / 32).clamp(256, 8192);
+            *entry_opt = Some(StorageTrieEntry::ResidentLarge {
+                r3: Box::new(ParallelR3::new_auto_grow(init_cap)),
+                buckets: Box::new(core::array::from_fn(|_| StorageBucket::Empty)),
+                storage_root: EMPTY_ROOT_HASH,
+                dirty_root: true,
+                clock_ref: true,
+                last_epoch: epoch,
+            });
+        } else {
+            *entry_opt = Some(StorageTrieEntry::ResidentSmall {
+                leaves: BTreeMap::new(),
+                storage_root: EMPTY_ROOT_HASH,
+                dirty_root: true,
+                dirty_for_slab: true,
+                clock_ref: true,
+                last_epoch: epoch,
+            });
+        }
+    }
+
+    // Inline promotion from ResidentSmall -> ResidentLarge when crossing threshold.
+    let mut promoted_from_small = false;
+    let should_promote = matches!(
+        entry_opt.as_ref(),
+        Some(StorageTrieEntry::ResidentSmall { leaves, .. })
+            if leaves.len() + slot_map.len() >= large_storage_threshold
+    );
+    if should_promote {
+        let promoted = match entry_opt.as_ref() {
+            Some(StorageTrieEntry::ResidentSmall {
+                leaves,
+                storage_root,
+                ..
+            }) => {
+                let init_cap = (leaves.len() / 32).clamp(256, 8192);
+                let mut r3 = ParallelR3::new_auto_grow(init_cap);
+                let mut noop = NoopReveal;
+                for (&k, &sv) in leaves {
+                    let s = k.nibble(0) as usize;
+                    r3.shards_mut()[s].upsert(&k, sv.to_leaf_val(), 1, epoch, &mut noop)?;
+                }
+                Some((r3, *storage_root))
+            }
+            _ => None,
+        };
+        if let Some((r3, storage_root)) = promoted
+            && let Some(StorageTrieEntry::ResidentSmall { leaves, .. }) = entry_opt.take()
+        {
+            let mut maps: [BTreeMap<H256, SlotVal>; 16] =
+                core::array::from_fn(|_| BTreeMap::new());
+            for (k, sv) in leaves {
+                maps[k.nibble(0) as usize].insert(k, sv);
+            }
+            let mut buckets: [StorageBucket; 16] =
+                core::array::from_fn(|_| StorageBucket::Empty);
+            for (i, m) in maps.into_iter().enumerate() {
+                if !m.is_empty() {
+                    buckets[i] = StorageBucket::Resident {
+                        leaves: m,
+                        dirty_for_slab: true,
+                        clock_ref: true,
+                    };
+                }
+            }
+            *entry_opt = Some(StorageTrieEntry::ResidentLarge {
+                r3: Box::new(r3),
+                buckets: Box::new(buckets),
+                storage_root,
+                dirty_root: false,
+                clock_ref: true,
+                last_epoch: epoch,
+            });
+            promoted_from_small = true;
+        }
+    }
+
+    let Some(entry) = entry_opt.as_mut() else {
+        return Err(Error::Corrupt("missing storage trie entry"));
+    };
+
+    match entry {
+        StorageTrieEntry::ResidentSmall {
+            leaves,
+            storage_root,
+            dirty_root,
+            dirty_for_slab,
+            clock_ref,
+            last_epoch,
+        } => {
+            let mut wrote_non_empty = false;
+            for (&hs, &val) in slot_map {
+                let sv = val.to_slot_val();
+                if sv.is_empty() {
+                    leaves.remove(&hs);
+                } else {
+                    wrote_non_empty = true;
+                    leaves.insert(hs, sv);
+                }
+            }
+            *dirty_for_slab = true;
+            *clock_ref = true;
+            *last_epoch = epoch;
+            if leaves.is_empty() {
+                *storage_root = EMPTY_ROOT_HASH;
+                *dirty_root = false;
+                Ok(InlineStorageOutcome {
+                    new_root: EMPTY_ROOT_HASH,
+                    is_now_empty: true,
+                    wrote_non_empty,
+                    invalidate_full_scope: true,
+                    touched_shard_mask: 0,
+                })
+            } else {
+                let scratch = small_scratch.get_or_insert_with(|| ParallelR3::new_auto_grow(64));
+                scratch.clear();
+                let mut noop = NoopReveal;
+                for (&k, &sv) in leaves.iter() {
+                    scratch.upsert(&k, sv.to_leaf_val(), epoch, &mut noop)?;
+                }
+                let r = scratch.compute_root(1)?;
+                *storage_root = r;
+                *dirty_root = false;
+                Ok(InlineStorageOutcome {
+                    new_root: r,
+                    is_now_empty: false,
+                    wrote_non_empty,
+                    invalidate_full_scope: true,
+                    touched_shard_mask: 0,
+                })
+            }
+        }
+        StorageTrieEntry::ResidentLarge {
+            r3,
+            buckets,
+            storage_root,
+            dirty_root,
+            clock_ref,
+            last_epoch,
+        } => {
+            let est_per_shard = if slot_map.len() >= 64 {
+                slot_map.len() / 16 + 4
+            } else {
+                0
+            };
+            let mut shard_updates: [Vec<(H256, SlotVal)>; 16] =
+                core::array::from_fn(|_| Vec::with_capacity(est_per_shard));
+            let mut wrote_non_empty = false;
+            for (&hs, &val) in slot_map {
+                let sv = val.to_slot_val();
+                if !sv.is_empty() {
+                    wrote_non_empty = true;
+                }
+                shard_updates[hs.nibble(0) as usize].push((hs, sv));
+            }
+
+            let mut touched_shard_mask = 0u16;
+            for (s, batch) in shard_updates.iter().enumerate() {
+                let shard = &mut r3.shards_mut()[s];
+                let bucket = &mut buckets[s];
+                if !batch.is_empty() {
+                    touched_shard_mask |= 1u16 << s;
+                    for &(hs, sv) in batch {
+                        let lv = sv.to_leaf_val();
+                        let mut prov = SingleSlotBucketReveal(bucket);
+                        shard.upsert(&hs, lv, 1, epoch, &mut prov)?;
+                        match bucket {
+                            StorageBucket::Resident {
+                                leaves,
+                                dirty_for_slab,
+                                clock_ref: b_ref,
+                            } => {
+                                if sv.is_empty() {
+                                    leaves.remove(&hs);
+                                } else {
+                                    leaves.insert(hs, sv);
+                                }
+                                *dirty_for_slab = true;
+                                *b_ref = true;
+                            }
+                            StorageBucket::Empty => {
+                                if !sv.is_empty() {
+                                    let mut m = BTreeMap::new();
+                                    m.insert(hs, sv);
+                                    *bucket = StorageBucket::Resident {
+                                        leaves: m,
+                                        dirty_for_slab: true,
+                                        clock_ref: true,
+                                    };
+                                }
+                            }
+                            StorageBucket::Blinded { .. } => {
+                                return Err(Error::Corrupt(
+                                    "blinded storage bucket was not revealed before inline mutation",
+                                ));
+                            }
+                        }
+                    }
+                }
+                let _ = shard.compute_root()?;
+            }
+
+            let r = r3.finalize_root_after_shards()?;
+            *storage_root = r;
+            *dirty_root = false;
+            *clock_ref = true;
+            *last_epoch = epoch;
+            Ok(InlineStorageOutcome {
+                new_root: r,
+                is_now_empty: r == EMPTY_ROOT_HASH,
+                wrote_non_empty,
+                invalidate_full_scope: promoted_from_small,
+                touched_shard_mask,
+            })
+        }
+        StorageTrieEntry::Blinded { .. } => Err(Error::Corrupt(
+            "blinded storage trie was not revealed before mutation",
+        )),
+    }
+}
+
 #[inline]
 fn add_r3_stats(dst: &mut R3Stats, src: R3Stats) {
     dst.hashes_computed += src.hashes_computed;
     dst.simd_x8_batches += src.simd_x8_batches;
     dst.nodes_reblinded += src.nodes_reblinded;
     dst.stubs_revealed += src.stubs_revealed;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::merkle_slab::InMemoryMerkleSlabs;
+    use tempodb_primitives::{EMPTY_CODE_HASH, Prng};
+
+    fn make_hashed_account(rng: &mut Prng, nonce: u64) -> Account {
+        let mut bal = [0u8; 32];
+        bal[16..24].copy_from_slice(&rng.next_u64().to_be_bytes());
+        bal[24..32].copy_from_slice(&rng.next_u64().to_be_bytes());
+        let code_hash = if nonce.is_multiple_of(3) {
+            keccak256(&nonce.to_le_bytes())
+        } else {
+            EMPTY_CODE_HASH
+        };
+        Account {
+            nonce,
+            balance: U256::from_be_bytes(bal),
+            storage_root: EMPTY_ROOT_HASH,
+            code_hash,
+        }
+    }
+
+    fn hashed_slot_key(contract_idx: usize, slot_idx: usize) -> H256 {
+        let mut buf = [0u8; 16];
+        buf[0..8].copy_from_slice(&(contract_idx as u64).to_le_bytes());
+        buf[8..16].copy_from_slice(&(slot_idx as u64).to_le_bytes());
+        keccak256(&buf)
+    }
+
+    fn to_hashed_delta(
+        accounts: &[(H256, Option<Account>)],
+        destroyed: &[H256],
+        storage: &HashMap<H256, HashMap<H256, U256>>,
+    ) -> HashedStateDelta {
+        let mut d = HashedStateDelta::new();
+        d.destroyed_accounts.extend_from_slice(destroyed);
+        d.accounts.extend_from_slice(accounts);
+        for (&ha, sm) in storage {
+            for (&hs, &val) in sm {
+                d.storage.push((ha, hs, val));
+            }
+        }
+        d
+    }
+
+    #[test]
+    fn parallel_phase4_and_direct_delta_bit_exact_32_contracts() {
+        let mut rng = Prng::from_seed(0x5A17_3201);
+        let num_contracts = 32usize;
+        let contract_addrs: Vec<H256> = (0..num_contracts)
+            .map(|i| keccak256(Address::from_u64((i + 1) as u64).as_bytes()))
+            .collect();
+
+        // Contract 0: mega-contract (3,000 slots >= MEGA_STORAGE_SLOT_THRESHOLD).
+        // Contracts 1..32: 31 medium contracts with 50..=300 slots (spanning both
+        // ResidentSmall < 256 and ResidentLarge >= 256).
+        let slot_counts: Vec<usize> = (0..num_contracts)
+            .map(|i| {
+                if i == 0 {
+                    3_000
+                } else {
+                    50 + ((i * 37) % 251)
+                }
+            })
+            .collect();
+
+        let seq_cfg = EvmdbTrieConfig {
+            max_ram_bytes: 256 * 1024 * 1024,
+            worker_threads: 1,
+            nodes_per_shard: 512,
+            large_storage_threshold: 256,
+        };
+        let par_cfg = EvmdbTrieConfig {
+            worker_threads: 8,
+            ..seq_cfg
+        };
+
+        let mut seq_trie = EvmdbTrie::new(seq_cfg, InMemoryMerkleSlabs::new()).unwrap();
+        let mut par_hashed_trie = EvmdbTrie::new(par_cfg, InMemoryMerkleSlabs::new()).unwrap();
+        let mut par_direct_trie = EvmdbTrie::new(par_cfg, InMemoryMerkleSlabs::new()).unwrap();
+
+        // Block 1: Seed all 32 contracts (1 mega-contract with 3,000 slots + 31 medium contracts).
+        let mut b1_accounts: Vec<(H256, Option<Account>)> = Vec::with_capacity(num_contracts);
+        let mut b1_storage: HashMap<H256, HashMap<H256, U256>> =
+            HashMap::with_capacity(num_contracts);
+        for (c, (&ha, &n)) in contract_addrs.iter().zip(&slot_counts).enumerate() {
+            b1_accounts.push((ha, Some(make_hashed_account(&mut rng, (c + 1) as u64))));
+            let mut sm = HashMap::with_capacity(n);
+            for s in 0..n {
+                let hs = hashed_slot_key(c, s);
+                let val = U256::from_u64(((c as u64 + 1) << 20) | (s as u64 + 1));
+                sm.insert(hs, val);
+            }
+            b1_storage.insert(ha, sm);
+        }
+
+        let b1_hashed = to_hashed_delta(&b1_accounts, &[], &b1_storage);
+        let r1_seq = seq_trie.apply_hashed_delta(1, &b1_hashed).unwrap();
+        let r1_par_hashed = par_hashed_trie.apply_hashed_delta(1, &b1_hashed).unwrap();
+        let r1_par_direct = par_direct_trie
+            .apply_prehashed_direct_delta(1, &b1_accounts, &[], b1_storage)
+            .unwrap();
+
+        assert_eq!(r1_par_hashed, r1_seq, "block 1 parallel apply_hashed_delta mismatch");
+        assert_eq!(r1_par_direct, r1_seq, "block 1 apply_prehashed_direct_delta mismatch");
+        for &ha in &contract_addrs {
+            assert_eq!(
+                par_direct_trie.storage_root_hashed(&ha),
+                seq_trie.storage_root_hashed(&ha),
+                "block 1 storage_root mismatch for {ha:?}"
+            );
+        }
+
+        // Block 2: Mega-contract updates/deletes/inserts (>= 2048 dirty slots), medium contract
+        // updates/deletes/inline promotions across 256 threshold, full storage wipes via
+        // zero-deletions, destroyed accounts, same-block destroy+recreate, and account deletion.
+        let mut b2_accounts: Vec<(H256, Option<Account>)> = Vec::new();
+        let mut b2_destroyed: Vec<H256> = Vec::new();
+        let mut b2_storage: HashMap<H256, HashMap<H256, U256>> =
+            HashMap::with_capacity(num_contracts);
+
+        // Mega-contract 0: 1,200 updates + 900 zero-deletions + 600 inserts = 2,700 dirty slots.
+        {
+            let ha = contract_addrs[0];
+            b2_accounts.push((ha, Some(make_hashed_account(&mut rng, 100))));
+            let mut sm = HashMap::with_capacity(2_700);
+            for s in 0..1_200usize {
+                sm.insert(
+                    hashed_slot_key(0, s),
+                    U256::from_u64(0x2000_0000 + s as u64 + 1),
+                );
+            }
+            for s in 1_200..2_100usize {
+                sm.insert(hashed_slot_key(0, s), U256::ZERO);
+            }
+            for s in 3_000..3_600usize {
+                sm.insert(
+                    hashed_slot_key(0, s),
+                    U256::from_u64(0x3000_0000 + s as u64 + 1),
+                );
+            }
+            b2_storage.insert(ha, sm);
+        }
+
+        // Medium contracts 1..=27 (except 21 and 26): updates + zero-deletions + 80 new inserts
+        // (triggers inline ResidentSmall -> ResidentLarge promotions for contracts near 256 slots).
+        for (c, (&ha, &n)) in contract_addrs
+            .iter()
+            .zip(&slot_counts)
+            .enumerate()
+            .skip(1)
+            .take(27)
+        {
+            if c == 21 || c == 26 {
+                continue;
+            }
+            if c.is_multiple_of(2) {
+                // Leave odd contracts without explicit account entry to also test
+                // storage-only account storage_root refresh in Phase 5+6.
+                b2_accounts.push((ha, Some(make_hashed_account(&mut rng, 200 + c as u64))));
+            }
+            let mut sm = HashMap::with_capacity(n + 80);
+            for s in 0..n {
+                if s.is_multiple_of(4) {
+                    sm.insert(hashed_slot_key(c, s), U256::ZERO);
+                } else if s.is_multiple_of(2) {
+                    sm.insert(
+                        hashed_slot_key(c, s),
+                        U256::from_u64(0x4000_0000 + (c as u64) * 1000 + s as u64 + 1),
+                    );
+                }
+            }
+            for s in n..(n + 80) {
+                sm.insert(
+                    hashed_slot_key(c, s),
+                    U256::from_u64(0x5000_0000 + (c as u64) * 1000 + s as u64 + 1),
+                );
+            }
+            b2_storage.insert(ha, sm);
+        }
+
+        // Contract 21 (74 slots -> stays ResidentSmall) and Contract 26 (259 slots -> ResidentLarge):
+        // zero-delete EVERY slot to test full storage emptying in parallel Phase 4.
+        for c in [21usize, 26usize] {
+            let ha = contract_addrs[c];
+            let n = slot_counts[c];
+            let mut sm = HashMap::with_capacity(n);
+            for s in 0..n {
+                sm.insert(hashed_slot_key(c, s), U256::ZERO);
+            }
+            b2_storage.insert(ha, sm);
+        }
+
+        // Contracts 28 and 29: destroyed accounts (wiped without recreate).
+        b2_destroyed.push(contract_addrs[28]);
+        b2_destroyed.push(contract_addrs[29]);
+
+        // Contract 30: destroyed AND recreated in the same block with 75 new slots.
+        {
+            let ha = contract_addrs[30];
+            b2_destroyed.push(ha);
+            b2_accounts.push((ha, Some(make_hashed_account(&mut rng, 999))));
+            let mut sm = HashMap::with_capacity(75);
+            for s in 0..75usize {
+                sm.insert(
+                    hashed_slot_key(30, 5_000 + s),
+                    U256::from_u64(0x6000_0000 + s as u64 + 1),
+                );
+            }
+            b2_storage.insert(ha, sm);
+        }
+
+        // Contract 31: explicit account deletion (None) + partial slot zero-deletions.
+        {
+            let ha = contract_addrs[31];
+            b2_accounts.push((ha, None));
+            let mut sm = HashMap::with_capacity(20);
+            for s in 0..20usize {
+                sm.insert(hashed_slot_key(31, s), U256::ZERO);
+            }
+            b2_storage.insert(ha, sm);
+        }
+
+        let b2_hashed = to_hashed_delta(&b2_accounts, &b2_destroyed, &b2_storage);
+        let r2_seq = seq_trie.apply_hashed_delta(2, &b2_hashed).unwrap();
+        let r2_par_hashed = par_hashed_trie.apply_hashed_delta(2, &b2_hashed).unwrap();
+        let r2_par_direct = par_direct_trie
+            .apply_prehashed_direct_delta(2, &b2_accounts, &b2_destroyed, b2_storage)
+            .unwrap();
+
+        assert_eq!(r2_par_hashed, r2_seq, "block 2 parallel apply_hashed_delta mismatch");
+        assert_eq!(r2_par_direct, r2_seq, "block 2 apply_prehashed_direct_delta mismatch");
+        assert_eq!(par_direct_trie.storage_root_hashed(&contract_addrs[21]), EMPTY_ROOT_HASH);
+        assert_eq!(par_direct_trie.storage_root_hashed(&contract_addrs[26]), EMPTY_ROOT_HASH);
+        assert_eq!(par_direct_trie.storage_root_hashed(&contract_addrs[28]), EMPTY_ROOT_HASH);
+        assert_eq!(par_direct_trie.storage_root_hashed(&contract_addrs[29]), EMPTY_ROOT_HASH);
+        for &ha in &contract_addrs {
+            assert_eq!(
+                par_direct_trie.storage_root_hashed(&ha),
+                seq_trie.storage_root_hashed(&ha),
+                "block 2 storage_root mismatch for {ha:?}"
+            );
+        }
+
+        // Block 3: Follow-up mutations across mega-contract + re-populated & promoted contracts.
+        let mut b3_accounts: Vec<(H256, Option<Account>)> = Vec::new();
+        let mut b3_storage: HashMap<H256, HashMap<H256, U256>> = HashMap::new();
+        {
+            let ha = contract_addrs[0];
+            let mut sm = HashMap::with_capacity(2_200);
+            for s in 0..1_100usize {
+                sm.insert(hashed_slot_key(0, s), U256::ZERO);
+            }
+            for s in 1_200..2_300usize {
+                sm.insert(
+                    hashed_slot_key(0, s),
+                    U256::from_u64(0x7000_0000 + s as u64 + 1),
+                );
+            }
+            b3_storage.insert(ha, sm);
+        }
+        for (c, &ha) in contract_addrs.iter().enumerate().skip(1).take(20) {
+            let mut sm = HashMap::with_capacity(60);
+            for s in 0..30usize {
+                sm.insert(hashed_slot_key(c, s), U256::ZERO);
+            }
+            for s in 30..60usize {
+                sm.insert(
+                    hashed_slot_key(c, s),
+                    U256::from_u64(0x8000_0000 + (c as u64) * 100 + s as u64 + 1),
+                );
+            }
+            b3_storage.insert(ha, sm);
+        }
+        // Re-create previously destroyed contract 28 with 100 slots.
+        {
+            let ha = contract_addrs[28];
+            b3_accounts.push((ha, Some(make_hashed_account(&mut rng, 3001))));
+            let mut sm = HashMap::with_capacity(100);
+            for s in 0..100usize {
+                sm.insert(
+                    hashed_slot_key(28, s),
+                    U256::from_u64(0x9000_0000 + s as u64 + 1),
+                );
+            }
+            b3_storage.insert(ha, sm);
+        }
+
+        let b3_hashed = to_hashed_delta(&b3_accounts, &[], &b3_storage);
+        let r3_seq = seq_trie.apply_hashed_delta(3, &b3_hashed).unwrap();
+        let r3_par_hashed = par_hashed_trie.apply_hashed_delta(3, &b3_hashed).unwrap();
+        let r3_par_direct = par_direct_trie
+            .apply_prehashed_direct_delta(3, &b3_accounts, &[], b3_storage)
+            .unwrap();
+
+        assert_eq!(r3_par_hashed, r3_seq, "block 3 parallel apply_hashed_delta mismatch");
+        assert_eq!(r3_par_direct, r3_seq, "block 3 apply_prehashed_direct_delta mismatch");
+
+        // Empty direct delta must be a no-op returning the exact same state_root.
+        let r4_empty = par_direct_trie
+            .apply_prehashed_direct_delta(4, &[], &[], HashMap::new())
+            .unwrap();
+        assert_eq!(r4_empty, r3_seq);
+    }
 }
