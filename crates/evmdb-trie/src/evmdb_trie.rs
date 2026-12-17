@@ -1173,8 +1173,9 @@ struct CoalescedDelta {
     destroyed: HashSet<H256>,
     /// Hashed address -> Option<Account> (last write wins).
     accounts: HashMap<H256, Option<Account>>,
-    /// Hashed address -> (Hashed slot -> U256; U256::ZERO means delete).
-    storage: HashMap<H256, HashMap<H256, U256>>,
+    /// Flat per-account deduplicated storage mutations: `(hashed_addr, Vec<(hashed_slot, val)>)`.
+    /// `U256::ZERO` means delete. Zero inner HashMaps / zero SipHash on the direct flat fast path.
+    storage: Vec<(H256, Vec<(H256, U256)>)>,
 }
 
 impl CoalescedDelta {
@@ -1182,7 +1183,7 @@ impl CoalescedDelta {
         let mut out = Self {
             destroyed: HashSet::with_capacity(delta.destroyed_accounts.len()),
             accounts: HashMap::with_capacity(delta.accounts.len()),
-            storage: HashMap::new(),
+            storage: Vec::new(),
         };
         for addr in &delta.destroyed_accounts {
             let h = keccak256(addr.as_bytes());
@@ -1194,13 +1195,18 @@ impl CoalescedDelta {
         }
         if !delta.storage.is_empty() {
             let mut addr_hash_cache: HashMap<Address, H256> = HashMap::new();
+            let mut map: HashMap<H256, HashMap<H256, U256>> = HashMap::new();
             for (addr, slot, val) in &delta.storage {
                 let ha = *addr_hash_cache
                     .entry(*addr)
                     .or_insert_with(|| keccak256(addr.as_bytes()));
                 let hs = keccak256(slot.as_be_bytes());
-                out.storage.entry(ha).or_default().insert(hs, *val);
+                map.entry(ha).or_default().insert(hs, *val);
             }
+            out.storage = map
+                .into_iter()
+                .map(|(ha, m)| (ha, m.into_iter().collect()))
+                .collect();
         }
         Ok(out)
     }
@@ -1209,7 +1215,7 @@ impl CoalescedDelta {
         let mut out = Self {
             destroyed: HashSet::with_capacity(delta.destroyed_accounts.len()),
             accounts: HashMap::with_capacity(delta.accounts.len()),
-            storage: HashMap::new(),
+            storage: Vec::new(),
         };
         for &h in &delta.destroyed_accounts {
             out.destroyed.insert(h);
@@ -1217,8 +1223,15 @@ impl CoalescedDelta {
         for &(h, acc_opt) in &delta.accounts {
             out.accounts.insert(h, acc_opt);
         }
-        for &(ha, hs, val) in &delta.storage {
-            out.storage.entry(ha).or_default().insert(hs, val);
+        if !delta.storage.is_empty() {
+            let mut map: HashMap<H256, HashMap<H256, U256>> = HashMap::new();
+            for &(ha, hs, val) in &delta.storage {
+                map.entry(ha).or_default().insert(hs, val);
+            }
+            out.storage = map
+                .into_iter()
+                .map(|(ha, m)| (ha, m.into_iter().collect()))
+                .collect();
         }
         Ok(out)
     }
@@ -1237,9 +1250,9 @@ impl CoalescedDelta {
                 out.push(h);
             }
         }
-        for &h in self.storage.keys() {
-            if seen.insert(h) {
-                out.push(h);
+        for (h, _) in &self.storage {
+            if seen.insert(*h) {
+                out.push(*h);
             }
         }
         out
@@ -1622,7 +1635,8 @@ impl<B: MerkleSlabBackend> EvmdbTrie<B> {
 
         // Storage tries needing reveal:
         // 1. Any storage trie with slot writes (unless wiped by selfdestruct first without needing undo).
-        for (&ha, slots) in &coalesced.storage {
+        for (ha, slots) in &coalesced.storage {
+            let ha = *ha;
             let wiped_first = coalesced.destroyed.contains(&ha);
             if wiped_first && !need_undo {
                 continue;
@@ -1640,7 +1654,7 @@ impl<B: MerkleSlabBackend> EvmdbTrie<B> {
                             }
                         }
                     } else {
-                        for (&hs, val) in slots {
+                        for &(hs, val) in slots {
                             let sn0 = hs.nibble(0);
                             if matches!(buckets[sn0 as usize], StorageBucket::Blinded { .. }) {
                                 large_storage_buckets_to_reveal.insert((ha, sn0));
@@ -2098,15 +2112,31 @@ impl<B: MerkleSlabBackend> EvmdbTrie<B> {
         Ok(root)
     }
 
-    /// Apply a pre-hashed block delta directly by moving the pre-coalesced `storage` map
-    /// (zero slot copying) with batched cold reveal, parallel storage + account hashing,
-    /// and CLOCK RAM enforcement.
+    /// Apply a pre-hashed block delta directly from a pre-coalesced `HashMap` storage map
+    /// with batched cold reveal, parallel storage + account hashing, and CLOCK RAM enforcement.
     pub fn apply_prehashed_direct_delta(
         &mut self,
         block_num: BlockNum,
         accounts: &[(H256, Option<Account>)],
         destroyed: &[H256],
         storage: std::collections::HashMap<H256, std::collections::HashMap<H256, U256>>,
+    ) -> Result<H256> {
+        let flat_storage: Vec<(H256, Vec<(H256, U256)>)> = storage
+            .into_iter()
+            .map(|(ha, m)| (ha, m.into_iter().collect()))
+            .collect();
+        self.apply_prehashed_flat_delta(block_num, accounts, destroyed, flat_storage)
+    }
+
+    /// Apply a pre-hashed block delta directly from flat deduplicated per-contract slot vectors
+    /// (zero inner `HashMap` allocations, zero SipHash) with batched cold reveal, parallel
+    /// storage + account hashing, and CLOCK RAM enforcement.
+    pub fn apply_prehashed_flat_delta(
+        &mut self,
+        block_num: BlockNum,
+        accounts: &[(H256, Option<Account>)],
+        destroyed: &[H256],
+        storage: Vec<(H256, Vec<(H256, U256)>)>,
     ) -> Result<H256> {
         if accounts.is_empty() && destroyed.is_empty() && storage.is_empty() {
             return self.state_root();
@@ -2123,6 +2153,35 @@ impl<B: MerkleSlabBackend> EvmdbTrie<B> {
             coalesced.accounts.insert(h, acc_opt);
         }
         let (root, _) = self.apply_coalesced_internal(block_num, &coalesced, false, true)?;
+        Ok(root)
+    }
+
+    /// Speculatively compute the exact Ethereum MPT `state_root` for a flat pre-hashed block
+    /// delta WITHOUT mutating canonical trie state (applies with undo capture, skips CLOCK
+    /// slab eviction, and immediately rolls back via `apply_undo` in O(dirty)).
+    pub fn preview_prehashed_flat_root(
+        &mut self,
+        block_num: BlockNum,
+        accounts: &[(H256, Option<Account>)],
+        destroyed: &[H256],
+        storage: Vec<(H256, Vec<(H256, U256)>)>,
+    ) -> Result<H256> {
+        if accounts.is_empty() && destroyed.is_empty() && storage.is_empty() {
+            return self.state_root();
+        }
+        let mut coalesced = CoalescedDelta {
+            destroyed: HashSet::with_capacity(destroyed.len()),
+            accounts: HashMap::with_capacity(accounts.len()),
+            storage,
+        };
+        for &h in destroyed {
+            coalesced.destroyed.insert(h);
+        }
+        for &(h, acc_opt) in accounts {
+            coalesced.accounts.insert(h, acc_opt);
+        }
+        let (root, undo) = self.apply_coalesced_internal(block_num, &coalesced, true, false)?;
+        let _ = self.apply_undo(block_num, &undo)?;
         Ok(root)
     }
 
@@ -2228,10 +2287,11 @@ impl<B: MerkleSlabBackend> EvmdbTrie<B> {
         // Phase 4: Capture prior storage slots for undo (if requested), then apply
         // storage slot mutations and recompute affected storage roots in parallel.
         if capture_undo {
-            for (&ha, slot_map) in &coalesced.storage {
+            for (ha, slots) in &coalesced.storage {
+                let ha = *ha;
                 if !coalesced.destroyed.contains(&ha) {
-                    let mut prior_slots = Vec::with_capacity(slot_map.len());
-                    for &hs in slot_map.keys() {
+                    let mut prior_slots = Vec::with_capacity(slots.len());
+                    for &(hs, _) in slots {
                         let prev = self.lookup_resident_slot_leaf(&ha, &hs);
                         prior_slots.push((hs, prev));
                     }
@@ -2640,10 +2700,11 @@ impl<B: MerkleSlabBackend> EvmdbTrie<B> {
             fake.accounts.insert(ha, None);
         }
         for (ha, slots) in &undo.prior_storage {
-            let m = fake.storage.entry(*ha).or_default();
+            let mut v = Vec::with_capacity(slots.len());
             for &(hs, _) in slots {
-                m.insert(hs, U256::ZERO);
+                v.push((hs, U256::ZERO));
             }
+            fake.storage.push((*ha, v));
         }
         let touched = fake.all_touched_accounts();
         let _ = self.reveal_batch_coalesced(&fake, &touched, false)?;
@@ -2655,15 +2716,15 @@ impl<B: MerkleSlabBackend> EvmdbTrie<B> {
 
         // Restore prior storage slots.
         for (ha, prior_slots) in &undo.prior_storage {
-            let mut slot_map = HashMap::with_capacity(prior_slots.len());
+            let mut slot_vec = Vec::with_capacity(prior_slots.len());
             for &(hs, prev_opt) in prior_slots {
                 let sv = match prev_opt {
                     Some(lv) => SlotVal::from_leaf_val(&lv)?,
                     None => SlotVal::EMPTY,
                 };
-                slot_map.insert(hs, sv);
+                slot_vec.push((hs, sv));
             }
-            let _ = self.apply_storage_mutations(*ha, &slot_map, epoch)?;
+            let _ = self.apply_storage_mutations(*ha, &slot_vec, epoch)?;
         }
 
         // Restore prior account leaves verbatim (includes exact prior storage_root!).
@@ -2747,56 +2808,59 @@ impl<B: MerkleSlabBackend> EvmdbTrie<B> {
     /// work-stealing (sorted descending by estimated work) with ZERO nested pool calls.
     fn apply_phase4_storage_mutations(
         &mut self,
-        storage: &HashMap<H256, HashMap<H256, U256>>,
+        storage: &[(H256, Vec<(H256, U256)>)],
         epoch: Epoch,
     ) -> Result<HashMap<H256, H256>> {
         let mut updated_storage_roots: HashMap<H256, H256> =
             HashMap::with_capacity(storage.len());
 
         if storage.len() < 2 || self.pool.num_threads() <= 1 {
-            for (&ha, slot_map) in storage {
-                let new_sr = self.apply_storage_mutations(ha, slot_map, epoch)?;
+            for (ha, slots) in storage {
+                let ha = *ha;
+                let new_sr = self.apply_storage_mutations(ha, slots.as_slice(), epoch)?;
                 updated_storage_roots.insert(ha, new_sr);
             }
             return Ok(updated_storage_roots);
         }
 
-        let mut mega_or_fallback: Vec<(H256, &HashMap<H256, U256>)> = Vec::new();
-        let mut parallel_candidates: Vec<(H256, &HashMap<H256, U256>, usize)> =
+        let mut mega_or_fallback: Vec<(H256, &[(H256, U256)])> = Vec::new();
+        let mut parallel_candidates: Vec<(H256, &[(H256, U256)], usize)> =
             Vec::with_capacity(storage.len());
 
-        for (&ha, slot_map) in storage {
-            if slot_map.is_empty() {
+        for (ha, slots) in storage {
+            let ha = *ha;
+            let slot_slice = slots.as_slice();
+            if slot_slice.is_empty() {
                 updated_storage_roots.insert(ha, self.current_storage_root_cached(&ha));
                 continue;
             }
-            if slot_map.len() >= MEGA_STORAGE_SLOT_THRESHOLD {
-                mega_or_fallback.push((ha, slot_map));
+            if slot_slice.len() >= MEGA_STORAGE_SLOT_THRESHOLD {
+                mega_or_fallback.push((ha, slot_slice));
                 continue;
             }
             match self.storage_tries.get(&ha) {
                 None => {
-                    parallel_candidates.push((ha, slot_map, slot_map.len()));
+                    parallel_candidates.push((ha, slot_slice, slot_slice.len()));
                 }
                 Some(StorageTrieEntry::ResidentSmall { leaves, .. }) => {
-                    parallel_candidates.push((ha, slot_map, leaves.len() + slot_map.len()));
+                    parallel_candidates.push((ha, slot_slice, leaves.len() + slot_slice.len()));
                 }
                 Some(StorageTrieEntry::ResidentLarge { buckets, .. }) => {
                     let any_blinded = buckets
                         .iter()
                         .any(|b| matches!(b, StorageBucket::Blinded { .. }));
                     let touched_blinded = any_blinded
-                        && slot_map.keys().any(|hs| {
+                        && slot_slice.iter().any(|(hs, _)| {
                             matches!(buckets[hs.nibble(0) as usize], StorageBucket::Blinded { .. })
                         });
                     if touched_blinded {
-                        mega_or_fallback.push((ha, slot_map));
+                        mega_or_fallback.push((ha, slot_slice));
                     } else {
-                        parallel_candidates.push((ha, slot_map, slot_map.len()));
+                        parallel_candidates.push((ha, slot_slice, slot_slice.len()));
                     }
                 }
                 Some(StorageTrieEntry::Blinded { .. }) => {
-                    mega_or_fallback.push((ha, slot_map));
+                    mega_or_fallback.push((ha, slot_slice));
                 }
             }
         }
@@ -2936,7 +3000,7 @@ impl<B: MerkleSlabBackend> EvmdbTrie<B> {
     fn apply_storage_mutations<V: SlotUpdateVal>(
         &mut self,
         ha: H256,
-        slot_map: &HashMap<H256, V>,
+        slot_map: &[(H256, V)],
         epoch: Epoch,
     ) -> Result<H256> {
         if slot_map.is_empty() {
@@ -2944,7 +3008,7 @@ impl<B: MerkleSlabBackend> EvmdbTrie<B> {
         }
 
         // Remove from pending tombstones if non-empty slots are being written.
-        let has_non_empty = slot_map.values().any(|v| !v.is_delete());
+        let has_non_empty = slot_map.iter().any(|(_, v)| !v.is_delete());
         if has_non_empty {
             self.pending_storage_tombstones.remove(&ha);
         }
@@ -2989,7 +3053,7 @@ impl<B: MerkleSlabBackend> EvmdbTrie<B> {
                 clock_ref,
                 last_epoch,
             } => {
-                for (&hs, &val) in slot_map {
+                for &(hs, val) in slot_map {
                     let sv = val.to_slot_val();
                     if sv.is_empty() {
                         leaves.remove(&hs);
@@ -3031,7 +3095,7 @@ impl<B: MerkleSlabBackend> EvmdbTrie<B> {
                 };
                 let mut shard_updates: [Vec<(H256, SlotVal)>; 16] =
                     core::array::from_fn(|_| Vec::with_capacity(est_per_shard));
-                for (&hs, &val) in slot_map {
+                for &(hs, val) in slot_map {
                     shard_updates[hs.nibble(0) as usize].push((hs, val.to_slot_val()));
                 }
 
@@ -4541,7 +4605,7 @@ impl InlineStorageOutcome {
 
 struct ParallelStorageJob<'a, V: SlotUpdateVal> {
     ha: H256,
-    slot_map: &'a HashMap<H256, V>,
+    slot_map: &'a [(H256, V)],
     entry: Option<StorageTrieEntry>,
     result: Result<InlineStorageOutcome>,
 }
@@ -4551,7 +4615,7 @@ struct ParallelStorageJob<'a, V: SlotUpdateVal> {
 /// `WorkerPool::execute_n` without any deadlock risk).
 fn apply_storage_entry_inline<V: SlotUpdateVal>(
     entry_opt: &mut Option<StorageTrieEntry>,
-    slot_map: &HashMap<H256, V>,
+    slot_map: &[(H256, V)],
     epoch: Epoch,
     large_storage_threshold: usize,
     small_scratch: &mut Option<ParallelR3>,
@@ -4568,7 +4632,7 @@ fn apply_storage_entry_inline<V: SlotUpdateVal>(
     }
 
     if entry_opt.is_none() {
-        let has_non_empty = slot_map.values().any(|v| !v.is_delete());
+        let has_non_empty = slot_map.iter().any(|(_, v)| !v.is_delete());
         if !has_non_empty {
             return Ok(InlineStorageOutcome::EMPTY);
         }
@@ -4664,7 +4728,7 @@ fn apply_storage_entry_inline<V: SlotUpdateVal>(
             last_epoch,
         } => {
             let mut wrote_non_empty = false;
-            for (&hs, &val) in slot_map {
+            for &(hs, val) in slot_map {
                 let sv = val.to_slot_val();
                 if sv.is_empty() {
                     leaves.remove(&hs);
@@ -4721,7 +4785,7 @@ fn apply_storage_entry_inline<V: SlotUpdateVal>(
             let mut shard_updates: [Vec<(H256, SlotVal)>; 16] =
                 core::array::from_fn(|_| Vec::with_capacity(est_per_shard));
             let mut wrote_non_empty = false;
-            for (&hs, &val) in slot_map {
+            for &(hs, val) in slot_map {
                 let sv = val.to_slot_val();
                 if !sv.is_empty() {
                     wrote_non_empty = true;
@@ -5092,18 +5156,36 @@ mod tests {
         }
 
         let b3_hashed = to_hashed_delta(&b3_accounts, &[], &b3_storage);
+        let b3_flat_preview: Vec<(H256, Vec<(H256, U256)>)> = b3_storage
+            .iter()
+            .map(|(&ha, sm)| (ha, sm.iter().map(|(&hs, &v)| (hs, v)).collect()))
+            .collect();
+        let b3_flat_apply = b3_flat_preview.clone();
+
+        // Speculative preview_prehashed_flat_root must match block 3 root bit-for-bit
+        // AND leave canonical trie state (block 2 root) 100% unchanged!
+        let r3_preview = par_direct_trie
+            .preview_prehashed_flat_root(3, &b3_accounts, &[], b3_flat_preview)
+            .unwrap();
+        assert_eq!(
+            par_direct_trie.state_root().unwrap(),
+            r2_seq,
+            "preview_prehashed_flat_root mutated canonical trie state"
+        );
+
         let r3_seq = seq_trie.apply_hashed_delta(3, &b3_hashed).unwrap();
         let r3_par_hashed = par_hashed_trie.apply_hashed_delta(3, &b3_hashed).unwrap();
-        let r3_par_direct = par_direct_trie
-            .apply_prehashed_direct_delta(3, &b3_accounts, &[], b3_storage)
+        let r3_par_flat = par_direct_trie
+            .apply_prehashed_flat_delta(3, &b3_accounts, &[], b3_flat_apply)
             .unwrap();
 
+        assert_eq!(r3_preview, r3_seq, "block 3 preview_prehashed_flat_root mismatch");
         assert_eq!(r3_par_hashed, r3_seq, "block 3 parallel apply_hashed_delta mismatch");
-        assert_eq!(r3_par_direct, r3_seq, "block 3 apply_prehashed_direct_delta mismatch");
+        assert_eq!(r3_par_flat, r3_seq, "block 3 apply_prehashed_flat_delta mismatch");
 
-        // Empty direct delta must be a no-op returning the exact same state_root.
+        // Empty flat delta must be a no-op returning the exact same state_root.
         let r4_empty = par_direct_trie
-            .apply_prehashed_direct_delta(4, &[], &[], HashMap::new())
+            .apply_prehashed_flat_delta(4, &[], &[], Vec::new())
             .unwrap();
         assert_eq!(r4_empty, r3_seq);
     }
