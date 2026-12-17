@@ -1,0 +1,15 @@
+[package]
+name = "archive-sim"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+archive-engine = { path = "../archive-engine" }
+archive-io = { path = "../archive-io" }
+archive-index = { path = "../archive-index" }
+archive-manifest = { path = "../archive-manifest" }
+archive-primitives = { path = "../archive-primitives" }

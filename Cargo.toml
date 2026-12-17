@@ -17,7 +17,17 @@ members = [
     "crates/evmdb-sim",
     "crates/evmdb-radix",
     "bin/tempodb-bench",
+    "crates/archive-primitives",
+    "crates/archive-io",
+    "crates/archive-manifest",
+    "crates/archive-static",
+    "crates/archive-index",
+    "crates/archive-engine",
+    "crates/archive-sim",
+    "bin/archive-sim",
+    "bin/archive-bench",
 ]
+exclude = ["bench-compare"]
 
 [workspace.package]
 version = "0.1.0"

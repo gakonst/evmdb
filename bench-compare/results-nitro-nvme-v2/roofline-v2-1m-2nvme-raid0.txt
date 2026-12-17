@@ -1,0 +1,22 @@
+dir=/mnt/nvme-raid0/roofline-v2-1m io_uring=true o_direct=true blocks=2000 txs_per_block=500 commit_batch=32 reads=131072 raw_mib=512 tx_epoch_cap=1048576 blocks_per_epoch=500000
+ingest commits=63 commit_seconds=4.090735 blocks_per_s=488.91 tx_per_s=244454.84 logical_bytes=921152000 os_write_bytes=603522048 os_wa=0.6552
+through_checkpoint checkpoint_ms=687.535 os_write_bytes=743806976 os_wa=0.8075 io_write_bytes=743553024 io_wa=0.8072 io_syncs=699 l0_entries=0
+footprint file_bytes=743263232 allocated_bytes=743321600 active_bytes=743262720 index_bytes=140276224 static_bytes=602977792 locator_ram_bytes=9990937 rss_bytes=416149504 peak_rss_bytes=494940160
+tx_index epochs=1 disk_bytes=41961984 disk_bytes_per_tx=41.9620 locator_ram_bytes=2626777 locator_ram_bytes_per_tx=2.6268
+clean_reopen_ms=13.237 under_5ms=false io_read_bytes=12353024
+cold_tx_hash_to_number qd=1 verified=131072 ops_per_s=12410.35 io_ops_per_s=12410.35 batch_us_p50=73.246 batch_us_p95=105.694 batch_us_p99=204.375 io_reads=131072 io_read_bytes=67108864 io_batches=131072 os_read_bytes=67108864
+cold_tx_hash_to_number qd=128 verified=131072 ops_per_s=444755.72 io_ops_per_s=444755.72 batch_us_p50=261.877 batch_us_p95=482.369 batch_us_p99=555.317 io_reads=131072 io_read_bytes=67108864 io_batches=1024 os_read_bytes=67108864
+raw_uring_512B qd=1 verified=131072 ops_per_s=12513.70 io_ops_per_s=12513.70 batch_us_p50=72.730 batch_us_p95=105.347 batch_us_p99=195.434 io_reads=131072 io_read_bytes=67108864 io_batches=131072 os_read_bytes=67108864
+raw_uring_512B qd=128 verified=131072 ops_per_s=459105.90 io_ops_per_s=459105.90 batch_us_p50=248.485 batch_us_p95=471.997 batch_us_p99=528.702 io_reads=131072 io_read_bytes=67108864 io_batches=1024 os_read_bytes=67108864
+raw_pool_512B rings=1 qd_per_ring=64 buffers_registered=true qd=64 verified=131072 ops_per_s=181934.11 io_ops_per_s=181934.11 batch_us_p50=324.727 batch_us_p95=583.622 batch_us_p99=721.657 io_reads=131072 io_read_bytes=67108864 io_batches=2048 os_read_bytes=67108864
+cold_pool_tx_hash_to_number rings=1 qd_per_ring=64 buffers_registered=true qd=64 verified=131072 ops_per_s=171836.90 io_ops_per_s=171836.90 batch_us_p50=358.198 batch_us_p95=600.509 batch_us_p99=758.770 io_reads=131072 io_read_bytes=67108864 io_batches=2048 os_read_bytes=67108864
+pool_comparison rings=1 raw_iops=181934.11 verified_tx_per_s=171836.90 pct_of_raw_iops=94.4501 sector_iops_pct_of_raw=94.4501 reads_per_tx=1.000000
+raw_pool_512B rings=4 qd_per_ring=64 buffers_registered=true qd=256 verified=131072 ops_per_s=365798.99 io_ops_per_s=365798.99 batch_us_p50=684.186 batch_us_p95=954.697 batch_us_p99=1053.897 io_reads=131072 io_read_bytes=67108864 io_batches=2048 os_read_bytes=67108864
+cold_pool_tx_hash_to_number rings=4 qd_per_ring=64 buffers_registered=true qd=256 verified=131072 ops_per_s=321326.76 io_ops_per_s=321326.76 batch_us_p50=774.914 batch_us_p95=1036.052 batch_us_p99=1125.737 io_reads=131072 io_read_bytes=67108864 io_batches=2048 os_read_bytes=67108864
+pool_comparison rings=4 raw_iops=365798.99 verified_tx_per_s=321326.76 pct_of_raw_iops=87.8424 sector_iops_pct_of_raw=87.8424 reads_per_tx=1.000000
+raw_pool_512B rings=8 qd_per_ring=64 buffers_registered=true qd=512 verified=131072 ops_per_s=523242.38 io_ops_per_s=523242.38 batch_us_p50=975.975 batch_us_p95=1173.574 batch_us_p99=1235.764 io_reads=131072 io_read_bytes=67108864 io_batches=2048 os_read_bytes=67108864
+cold_pool_tx_hash_to_number rings=8 qd_per_ring=64 buffers_registered=true qd=512 verified=131072 ops_per_s=453585.83 io_ops_per_s=453585.83 batch_us_p50=1127.954 batch_us_p95=1332.298 batch_us_p99=1407.359 io_reads=131072 io_read_bytes=67108864 io_batches=2048 os_read_bytes=67108864
+pool_comparison rings=8 raw_iops=523242.38 verified_tx_per_s=453585.83 pct_of_raw_iops=86.6875 sector_iops_pct_of_raw=86.6875 reads_per_tx=1.000000
+raw_pool_512B rings=16 qd_per_ring=64 buffers_registered=true qd=1024 verified=131072 ops_per_s=700091.85 io_ops_per_s=700091.85 batch_us_p50=1452.191 batch_us_p95=1704.807 batch_us_p99=1808.675 io_reads=131072 io_read_bytes=67108864 io_batches=2048 os_read_bytes=67108864
+cold_pool_tx_hash_to_number rings=16 qd_per_ring=64 buffers_registered=true qd=1024 verified=131072 ops_per_s=570151.55 io_ops_per_s=570151.55 batch_us_p50=1786.213 batch_us_p95=2006.159 batch_us_p99=2042.585 io_reads=131072 io_read_bytes=67108864 io_batches=2048 os_read_bytes=67108864
+pool_comparison rings=16 raw_iops=700091.85 verified_tx_per_s=570151.55 pct_of_raw_iops=81.4395 sector_iops_pct_of_raw=81.4395 reads_per_tx=1.000000

@@ -1,0 +1,451 @@
+{
+  "evmdb-archive": {
+    "allocated_bytes": 51003392,
+    "backend": "evmdb-archive",
+    "blocks_per_epoch": 500000,
+    "cold_accounts": 100000,
+    "cold_policy": "fresh reader + POSIX_FADV_DONTNEED per point or batch; application QD",
+    "commit_batch": 16,
+    "crash_reopen_ms": 112.758404,
+    "directory": "target/paired-500x100-b16/evmdb-archive",
+    "disk_bytes": 50931200,
+    "hot_accounts": 64,
+    "ingest": {
+      "blocks_per_s": 898.7256754750728,
+      "commit_seconds": 0.556343291,
+      "commits": 32,
+      "io_stats": {
+        "batches": 6040,
+        "l0_entries": 115590,
+        "locator_ram_bytes": 494818,
+        "read_bytes": 8192,
+        "reads": 2,
+        "syncs": 355,
+        "write_bytes": 43699200,
+        "writes": 7049
+      },
+      "logical_bytes": 58769760,
+      "logical_mb_per_s": 105.63578450701584,
+      "mode": {
+        "batch": "native index/full-tx; static changeset gather",
+        "io_uring": true,
+        "o_direct": true
+      },
+      "peak_rss_bytes": 51200000,
+      "read_bytes": 126976,
+      "steady_rss_bytes": 51200000,
+      "syscw": 0,
+      "tx_per_s": 89872.56754750728,
+      "wall_seconds_with_generation": 0.600701318,
+      "write_amplification": 0.7456569501049519,
+      "write_bytes": 43822080
+    },
+    "mode": {
+      "batch": "native index/full-tx; static changeset gather",
+      "io_uring": true,
+      "o_direct": true
+    },
+    "num_blocks": 500,
+    "reader_end_rss_bytes": 21807104,
+    "reader_peak_rss_bytes": 26042368,
+    "reads": [
+      {
+        "operation": "tx_hash_to_number",
+        "qd1": {
+          "cold_io_verified": true,
+          "io_stats": {
+            "batches": 128,
+            "read_bytes": 65536,
+            "reads": 128
+          },
+          "lookups_per_s": 13080.641233471766,
+          "p50_us": 74.981,
+          "p95_us": 93.148,
+          "p99_us": 115.091,
+          "read_bytes": 65536,
+          "samples": 128,
+          "write_bytes": 0
+        },
+        "qd128": {
+          "cold_io_verified": true,
+          "io_stats": {
+            "batches": 1,
+            "read_bytes": 65536,
+            "reads": 128
+          },
+          "lookups_per_s": 190159.82338906403,
+          "mean_batch_us": 673.118,
+          "read_bytes": 65536,
+          "samples": 128,
+          "write_bytes": 0
+        }
+      },
+      {
+        "operation": "tx_hash_to_tx_receipt",
+        "qd1": {
+          "cold_io_verified": true,
+          "io_stats": {
+            "batches": 256,
+            "read_bytes": 1344000,
+            "reads": 384
+          },
+          "lookups_per_s": 3783.485882203236,
+          "p50_us": 222.249,
+          "p95_us": 281.907,
+          "p99_us": 500.281,
+          "read_bytes": 1344000,
+          "samples": 128,
+          "write_bytes": 0
+        },
+        "qd128": {
+          "cold_io_verified": true,
+          "io_stats": {
+            "batches": 4,
+            "read_bytes": 1266176,
+            "reads": 369
+          },
+          "lookups_per_s": 37016.01202789041,
+          "mean_batch_us": 3457.963,
+          "read_bytes": 1266176,
+          "samples": 128,
+          "write_bytes": 0
+        }
+      },
+      {
+        "operation": "account_history",
+        "qd1": {
+          "cold_io_verified": true,
+          "io_stats": {
+            "batches": 128,
+            "read_bytes": 65536,
+            "reads": 128
+          },
+          "lookups_per_s": 12224.330600908936,
+          "p50_us": 81.922,
+          "p95_us": 100.629,
+          "p99_us": 125.025,
+          "read_bytes": 65536,
+          "samples": 128,
+          "write_bytes": 0
+        },
+        "qd128": {
+          "cold_io_verified": true,
+          "io_stats": {
+            "batches": 1,
+            "read_bytes": 59392,
+            "reads": 116
+          },
+          "lookups_per_s": 157796.37364208823,
+          "mean_batch_us": 811.172,
+          "read_bytes": 59392,
+          "samples": 128,
+          "write_bytes": 0
+        }
+      },
+      {
+        "operation": "storage_history",
+        "qd1": {
+          "cold_io_verified": true,
+          "io_stats": {
+            "batches": 128,
+            "read_bytes": 65536,
+            "reads": 128
+          },
+          "lookups_per_s": 12741.146097944376,
+          "p50_us": 76.644,
+          "p95_us": 95.041,
+          "p99_us": 105.046,
+          "read_bytes": 65536,
+          "samples": 128,
+          "write_bytes": 0
+        },
+        "qd128": {
+          "cold_io_verified": true,
+          "io_stats": {
+            "batches": 2,
+            "read_bytes": 90112,
+            "reads": 176
+          },
+          "lookups_per_s": 116811.34238134522,
+          "mean_batch_us": 1095.784,
+          "read_bytes": 90112,
+          "samples": 128,
+          "write_bytes": 0
+        }
+      },
+      {
+        "operation": "account_changeset",
+        "qd1": {
+          "cold_io_verified": true,
+          "io_stats": {
+            "batches": 128,
+            "read_bytes": 701952,
+            "reads": 128
+          },
+          "lookups_per_s": 10824.77147469752,
+          "p50_us": 89.692,
+          "p95_us": 143.562,
+          "p99_us": 164.794,
+          "read_bytes": 701952,
+          "samples": 128,
+          "write_bytes": 0
+        },
+        "qd128": {
+          "cold_io_verified": true,
+          "io_stats": {
+            "batches": 1,
+            "read_bytes": 586752,
+            "reads": 107
+          },
+          "lookups_per_s": 30678.735873101243,
+          "mean_batch_us": 4172.271,
+          "read_bytes": 586752,
+          "samples": 128,
+          "write_bytes": 0
+        }
+      },
+      {
+        "operation": "storage_changeset",
+        "qd1": {
+          "cold_io_verified": true,
+          "io_stats": {
+            "batches": 375,
+            "read_bytes": 2219520,
+            "reads": 375
+          },
+          "lookups_per_s": 3627.606470675024,
+          "p50_us": 274.427,
+          "p95_us": 343.198,
+          "p99_us": 423.247,
+          "read_bytes": 2219520,
+          "samples": 128,
+          "write_bytes": 0
+        },
+        "qd128": {
+          "cold_io_verified": true,
+          "io_stats": {
+            "batches": 3,
+            "read_bytes": 1857024,
+            "reads": 314
+          },
+          "lookups_per_s": 44878.96004229842,
+          "mean_batch_us": 2852.116,
+          "read_bytes": 1857024,
+          "samples": 128,
+          "write_bytes": 0
+        }
+      }
+    ],
+    "recovery_and_checkpoint_io_stats": {
+      "batches": 1242,
+      "l0_entries": 0,
+      "locator_ram_bytes": 1181905,
+      "read_bytes": 7562240,
+      "reads": 1227,
+      "syncs": 5,
+      "write_bytes": 7378944,
+      "writes": 903
+    },
+    "recovery_and_checkpoint_read_bytes": 7566336,
+    "recovery_and_checkpoint_syscw": 0,
+    "recovery_and_checkpoint_write_bytes": 7383040,
+    "seed": 42,
+    "slots_per_tx": 3,
+    "total_write_amplification": 0.871283462787665,
+    "total_write_bytes": 51205120,
+    "tx_epoch_cap": 1048576,
+    "txs_per_block": 100,
+    "verified_answers": 1536
+  },
+  "reth": {
+    "allocated_bytes": 44908544,
+    "backend": "RethRocksBaseline + RethNippyBaseline",
+    "blocks_per_epoch": 500000,
+    "cold_accounts": 100000,
+    "cold_policy": "fresh reader + POSIX_FADV_DONTNEED per point or batch; application QD",
+    "commit_batch": 16,
+    "crash_reopen_ms": 184.056405,
+    "directory": "target/paired-500x100-b16/reth",
+    "disk_bytes": 44810985,
+    "hot_accounts": 64,
+    "ingest": {
+      "blocks_per_s": 969.3069591139172,
+      "commit_seconds": 0.515832467,
+      "commits": 32,
+      "io_stats": null,
+      "logical_bytes": 58769760,
+      "logical_mb_per_s": 113.93187470690944,
+      "mode": {
+        "io_uring": false,
+        "o_direct": false
+      },
+      "peak_rss_bytes": 38588416,
+      "read_bytes": 0,
+      "steady_rss_bytes": 38219776,
+      "syscw": 5653,
+      "tx_per_s": 96930.69591139173,
+      "wall_seconds_with_generation": 0.559893067,
+      "write_amplification": 0.9491161440849852,
+      "write_bytes": 55779328
+    },
+    "mode": {
+      "io_uring": false,
+      "o_direct": false
+    },
+    "num_blocks": 500,
+    "reader_end_rss_bytes": 15646720,
+    "reader_peak_rss_bytes": 36835328,
+    "reads": [
+      {
+        "operation": "tx_hash_to_number",
+        "qd1": {
+          "cold_io_verified": true,
+          "io_stats": null,
+          "lookups_per_s": 8415.775608071019,
+          "p50_us": 106.638,
+          "p95_us": 159.516,
+          "p99_us": 319.363,
+          "read_bytes": 2613248,
+          "samples": 128,
+          "write_bytes": 0
+        },
+        "qd128": {
+          "cold_io_verified": true,
+          "io_stats": null,
+          "lookups_per_s": 48261.29267118337,
+          "mean_batch_us": 2652.229,
+          "read_bytes": 1490944,
+          "samples": 128,
+          "write_bytes": 0
+        }
+      },
+      {
+        "operation": "tx_hash_to_tx_receipt",
+        "qd1": {
+          "cold_io_verified": true,
+          "io_stats": null,
+          "lookups_per_s": 1123.3663554479645,
+          "p50_us": 861.857,
+          "p95_us": 1082.975,
+          "p99_us": 1334.166,
+          "read_bytes": 131141632,
+          "samples": 128,
+          "write_bytes": 0
+        },
+        "qd128": {
+          "cold_io_verified": true,
+          "io_stats": null,
+          "lookups_per_s": 31152.511500874454,
+          "mean_batch_us": 4108.818,
+          "read_bytes": 19689472,
+          "samples": 128,
+          "write_bytes": 0
+        }
+      },
+      {
+        "operation": "account_history",
+        "qd1": {
+          "cold_io_verified": true,
+          "io_stats": null,
+          "lookups_per_s": 9187.77552111017,
+          "p50_us": 101.58,
+          "p95_us": 149.912,
+          "p99_us": 194.608,
+          "read_bytes": 1622016,
+          "samples": 128,
+          "write_bytes": 0
+        },
+        "qd128": {
+          "cold_io_verified": true,
+          "io_stats": null,
+          "lookups_per_s": 68985.62565920346,
+          "mean_batch_us": 1855.459,
+          "read_bytes": 774144,
+          "samples": 128,
+          "write_bytes": 0
+        }
+      },
+      {
+        "operation": "storage_history",
+        "qd1": {
+          "cold_io_verified": true,
+          "io_stats": null,
+          "lookups_per_s": 8368.610075858835,
+          "p50_us": 109.752,
+          "p95_us": 167.889,
+          "p99_us": 285.113,
+          "read_bytes": 1716224,
+          "samples": 128,
+          "write_bytes": 0
+        },
+        "qd128": {
+          "cold_io_verified": true,
+          "io_stats": null,
+          "lookups_per_s": 55637.22443273938,
+          "mean_batch_us": 2300.618,
+          "read_bytes": 1454080,
+          "samples": 128,
+          "write_bytes": 0
+        }
+      },
+      {
+        "operation": "account_changeset",
+        "qd1": {
+          "cold_io_verified": true,
+          "io_stats": null,
+          "lookups_per_s": 1964.56767140592,
+          "p50_us": 421.935,
+          "p95_us": 975.906,
+          "p99_us": 2272.006,
+          "read_bytes": 65290240,
+          "samples": 128,
+          "write_bytes": 0
+        },
+        "qd128": {
+          "cold_io_verified": true,
+          "io_stats": null,
+          "lookups_per_s": 39741.90119045623,
+          "mean_batch_us": 3220.782,
+          "read_bytes": 2895872,
+          "samples": 128,
+          "write_bytes": 0
+        }
+      },
+      {
+        "operation": "storage_changeset",
+        "qd1": {
+          "cold_io_verified": true,
+          "io_stats": null,
+          "lookups_per_s": 1847.012955814659,
+          "p50_us": 449.025,
+          "p95_us": 557.195,
+          "p99_us": 2775.833,
+          "read_bytes": 67129344,
+          "samples": 128,
+          "write_bytes": 0
+        },
+        "qd128": {
+          "cold_io_verified": true,
+          "io_stats": null,
+          "lookups_per_s": 52252.57588870201,
+          "mean_batch_us": 2449.64,
+          "read_bytes": 11390976,
+          "samples": 128,
+          "write_bytes": 0
+        }
+      }
+    ],
+    "recovery_and_checkpoint_io_stats": null,
+    "recovery_and_checkpoint_read_bytes": 20230144,
+    "recovery_and_checkpoint_syscw": 45,
+    "recovery_and_checkpoint_write_bytes": 8962048,
+    "seed": 42,
+    "slots_per_tx": 3,
+    "total_write_amplification": 1.1016103519905476,
+    "total_write_bytes": 64741376,
+    "tx_epoch_cap": 1048576,
+    "txs_per_block": 100,
+    "verified_answers": 1536
+  },
+  "verified_pairs": 1536
+}

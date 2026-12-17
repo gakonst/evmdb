@@ -1,0 +1,23 @@
+[workspace]
+resolver = "3"
+
+[package]
+name = "bench-compare"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[features]
+evmdb-archive = ["dep:archive-engine", "dep:archive-io", "dep:archive-bench"]
+
+[dependencies]
+archive-primitives = { path = "../crates/archive-primitives" }
+archive-engine = { path = "../crates/archive-engine", optional = true }
+archive-io = { path = "../crates/archive-io", optional = true }
+archive-bench = { path = "../bin/archive-bench", optional = true }
+rocksdb = { version = "0.24", default-features = false, features = ["lz4", "zstd", "bindgen-runtime"] }
+roaring = "0.11.3"
+lz4_flex = { version = "0.12", default-features = false }
+memmap2 = "0.9"
+libc = "0.2"
+serde_json = "1"

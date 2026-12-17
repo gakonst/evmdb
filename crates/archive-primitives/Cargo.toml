@@ -1,0 +1,8 @@
+[package]
+name = "archive-primitives"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true

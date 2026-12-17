@@ -1,0 +1,18 @@
+1000 seeds x 24 blocks, double-run=true: 54683 txs, 3900 mid-operation and 4575 post-operation recoveries per pass, digest=6968418949538148267 (14.002s)
+caught manifest_skip_crc_check: CRC bypass selected a corrupt generation with tip 6 instead of rolling back
+caught manifest_pick_older_slot: selected generation 0 despite a valid generation 1
+caught manifest_skip_manifest_sync: acknowledged generation 1 vanished on reboot without manifest sync
+caught static_skip_frame_crc: frame CRC bypass returned a one-bit-corrupted header hash
+caught index_skip_bucket_crc: bucket CRC bypass silently changed transaction ordinal 7 to 6
+caught index_stale_locator_on_unwind: unwound hash still points at a retired epoch instead of missing
+caught index_wrong_before_first_write: block 19 returned InChangeset(20) instead of NotYetWritten
+caught engine_skip_data_sync_before_manifest: durable manifest references an unsynced, lost index catalog
+caught engine_skip_index_replay_on_recovery: transaction 0 survived reboot but its L0 hash lookup disappeared
+caught invalid_evmdb_checkpoint_ahead_of_tip: engine and manifest rejected C=1 above S=0 without publishing
+caught posting_corrupt_bytes_detection: posting decoder rejected a 65-bit delta width
+caught lz4_corrupt_stream_detection: LZ4 decoder rejected a zero-distance match
+caught pthash_corrupt_trailer: TXE2 recovery rejected a flipped PTHash pilot
+caught binary_fuse_corrupt_trailer: HIS2 recovery rejected a flipped BinaryFuse16 cell
+caught elias_fano_corrupt_posting: Elias-Fano decoder rejected an impossible low-bit split
+caught subblock_changeset_corrupt_frame: point and batch reads rejected a damaged storage continuation; its sibling remained readable
+16/16 canaries caught

@@ -3,6 +3,80 @@
 version = 4
 
 [[package]]
+name = "archive-bench"
+version = "0.1.0"
+dependencies = [
+ "archive-engine",
+ "archive-io",
+ "archive-primitives",
+]
+
+[[package]]
+name = "archive-engine"
+version = "0.1.0"
+dependencies = [
+ "archive-index",
+ "archive-io",
+ "archive-manifest",
+ "archive-primitives",
+ "archive-static",
+]
+
+[[package]]
+name = "archive-index"
+version = "0.1.0"
+dependencies = [
+ "archive-io",
+ "archive-primitives",
+]
+
+[[package]]
+name = "archive-io"
+version = "0.1.0"
+dependencies = [
+ "archive-primitives",
+]
+
+[[package]]
+name = "archive-manifest"
+version = "0.1.0"
+dependencies = [
+ "archive-io",
+ "archive-primitives",
+]
+
+[[package]]
+name = "archive-primitives"
+version = "0.1.0"
+
+[[package]]
+name = "archive-sim"
+version = "0.1.0"
+dependencies = [
+ "archive-engine",
+ "archive-index",
+ "archive-io",
+ "archive-manifest",
+ "archive-primitives",
+]
+
+[[package]]
+name = "archive-sim-bin"
+version = "0.1.0"
+dependencies = [
+ "archive-sim",
+]
+
+[[package]]
+name = "archive-static"
+version = "0.1.0"
+dependencies = [
+ "archive-io",
+ "archive-manifest",
+ "archive-primitives",
+]
+
+[[package]]
 name = "evmdb-disk"
 version = "0.1.0"
 dependencies = [

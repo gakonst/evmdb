@@ -1,0 +1,19 @@
+total 642520
+-rw-r--r-- 1 root root 189520384 Dec 17 14:08 static-transactions-0.dat
+-rw-r--r-- 1 root root 153322496 Dec 17 14:08 static-storage-change-sets-0.dat
+-rw-r--r-- 1 root root 125051904 Dec 17 14:08 static-receipts-0.dat
+-rw-r--r-- 1 root root  42042880 Dec 17 14:08 static-account-change-sets-0.dat
+-rw-r--r-- 1 root root  31967744 Dec 17 14:08 stor-history-2.idx
+-rw-r--r-- 1 root root  31931392 Dec 17 14:08 stor-history-1.idx
+-rw-r--r-- 1 root root  21922816 Dec 17 14:08 stor-history-3.idx
+-rw-r--r-- 1 root root  16190976 Dec 17 14:08 static-transaction-senders-0.dat
+-rw-r--r-- 1 root root  15261696 Dec 17 14:08 tx-wal-2.bin
+-rw-r--r-- 1 root root  11128320 Dec 17 14:08 acct-history-1.idx
+-rw-r--r-- 1 root root   7462912 Dec 17 14:08 tx-1.idx
+-rw-r--r-- 1 root root   6767616 Dec 17 14:08 tx-2.idx
+-rw-r--r-- 1 root root   3614720 Dec 17 14:08 static.dir
+-rw-r--r-- 1 root root   1440256 Dec 17 14:08 static-headers-0.dat
+-rw-r--r-- 1 root root    240128 Dec 17 14:08 static-header-hashes-0.dat
+-rw-r--r-- 1 root root      8192 Dec 17 14:08 manifest.sb
+-rw-r--r-- 1 root root       512 Dec 17 14:08 index-catalog-0.bin
+-rw-r--r-- 1 root root       512 Dec 17 14:08 index-catalog-1.bin

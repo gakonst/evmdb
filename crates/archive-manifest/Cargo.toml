@@ -1,0 +1,12 @@
+[package]
+name = "archive-manifest"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+archive-primitives = { path = "../archive-primitives" }
+archive-io = { path = "../archive-io" }

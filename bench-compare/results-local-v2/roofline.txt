@@ -1,0 +1,42 @@
+dir=bench-compare/target/v2-sweep-26072-r0 io_uring=true o_direct=true blocks=500 txs_per_block=100 commit_batch=16 reads=8192 raw_mib=64 tx_epoch_cap=1048576 blocks_per_epoch=500000
+ingest commits=32 commit_seconds=0.203565 blocks_per_s=2456.22 tx_per_s=245621.65 logical_bytes=46288000 os_write_bytes=30852096 os_wa=0.6665
+through_checkpoint checkpoint_ms=38.412 os_write_bytes=37895680 os_wa=0.8187 io_write_bytes=37768704 io_wa=0.8160 io_syncs=358 l0_entries=0
+footprint file_bytes=37621760 allocated_bytes=37675008 active_bytes=37621248 index_bytes=7034880 static_bytes=30577664 locator_ram_bytes=516910 rss_bytes=36999168 peak_rss_bytes=36999168
+tx_index epochs=1 disk_bytes=2104832 disk_bytes_per_tx=42.0966 locator_ram_bytes=137166 locator_ram_bytes_per_tx=2.7433
+clean_reopen_ms=3.982 under_5ms=true io_read_bytes=687104
+cold_tx_hash_to_number qd=1 verified=8192 ops_per_s=11766.81 io_ops_per_s=11766.81 batch_us_p50=75.422 batch_us_p95=92.166 batch_us_p99=127.739 io_reads=8192 io_read_bytes=4194304 io_batches=8192 os_read_bytes=4194304
+cold_tx_hash_to_number qd=128 verified=8192 ops_per_s=198812.22 io_ops_per_s=198812.22 batch_us_p50=636.723 batch_us_p95=763.130 batch_us_p99=876.118 io_reads=8192 io_read_bytes=4194304 io_batches=64 os_read_bytes=4194304
+raw_uring_512B qd=1 verified=8192 ops_per_s=11182.26 io_ops_per_s=11182.26 batch_us_p50=75.202 batch_us_p95=98.987 batch_us_p99=196.360 io_reads=8192 io_read_bytes=4194304 io_batches=8192 os_read_bytes=4194304
+raw_uring_512B qd=128 verified=8192 ops_per_s=210776.66 io_ops_per_s=210776.66 batch_us_p50=482.504 batch_us_p95=560.380 batch_us_p99=4430.260 io_reads=8192 io_read_bytes=4194304 io_batches=64 os_read_bytes=4194304
+raw_pool_512B rings=1 qd_per_ring=64 buffers_registered=true qd=64 verified=8192 ops_per_s=192361.59 io_ops_per_s=192361.59 batch_us_p50=325.733 batch_us_p95=382.507 batch_us_p99=395.406 io_reads=8192 io_read_bytes=4194304 io_batches=128 os_read_bytes=4194304
+cold_pool_tx_hash_to_number rings=1 qd_per_ring=64 buffers_registered=true qd=64 verified=8192 ops_per_s=117294.21 io_ops_per_s=117294.21 batch_us_p50=422.896 batch_us_p95=688.069 batch_us_p99=3499.312 io_reads=8192 io_read_bytes=4194304 io_batches=128 os_read_bytes=4194304
+pool_comparison rings=1 raw_iops=192361.59 verified_tx_per_s=117294.21 pct_of_raw_iops=60.9759 sector_iops_pct_of_raw=60.9759 reads_per_tx=1.000000
+raw_pool_512B rings=4 qd_per_ring=64 buffers_registered=true qd=256 verified=8192 ops_per_s=233517.84 io_ops_per_s=233517.84 batch_us_p50=939.871 batch_us_p95=1403.038 batch_us_p99=4005.211 io_reads=8192 io_read_bytes=4194304 io_batches=128 os_read_bytes=4194304
+cold_pool_tx_hash_to_number rings=4 qd_per_ring=64 buffers_registered=true qd=256 verified=8192 ops_per_s=172579.54 io_ops_per_s=172579.54 batch_us_p50=1262.710 batch_us_p95=4477.581 batch_us_p99=5600.855 io_reads=8192 io_read_bytes=4194304 io_batches=128 os_read_bytes=4194304
+pool_comparison rings=4 raw_iops=233517.84 verified_tx_per_s=172579.54 pct_of_raw_iops=73.9042 sector_iops_pct_of_raw=73.9042 reads_per_tx=1.000000
+dir=bench-compare/target/v2-sweep-26072-r8 io_uring=true o_direct=true blocks=500 txs_per_block=100 commit_batch=16 reads=8192 raw_mib=64 tx_epoch_cap=1048576 blocks_per_epoch=500000
+ingest commits=32 commit_seconds=0.202453 blocks_per_s=2469.71 tx_per_s=246971.26 logical_bytes=46288000 os_write_bytes=30852096 os_wa=0.6665
+through_checkpoint checkpoint_ms=27.807 os_write_bytes=37895680 os_wa=0.8187 io_write_bytes=37768704 io_wa=0.8160 io_syncs=358 l0_entries=0
+footprint file_bytes=37621760 allocated_bytes=37675008 active_bytes=37621248 index_bytes=7034880 static_bytes=30577664 locator_ram_bytes=516910 rss_bytes=37031936 peak_rss_bytes=37031936
+tx_index epochs=1 disk_bytes=2104832 disk_bytes_per_tx=42.0966 locator_ram_bytes=137166 locator_ram_bytes_per_tx=2.7433
+clean_reopen_ms=3.480 under_5ms=true io_read_bytes=687104
+cold_tx_hash_to_number qd=1 verified=8192 ops_per_s=12938.23 io_ops_per_s=12938.23 batch_us_p50=73.750 batch_us_p95=84.865 batch_us_p99=103.894 io_reads=8192 io_read_bytes=4194304 io_batches=8192 os_read_bytes=4194304
+cold_tx_hash_to_number qd=128 verified=8192 ops_per_s=189715.86 io_ops_per_s=189715.86 batch_us_p50=570.775 batch_us_p95=1101.371 batch_us_p99=3198.998 io_reads=8192 io_read_bytes=4194304 io_batches=64 os_read_bytes=4194304
+raw_uring_512B qd=1 verified=8192 ops_per_s=12537.45 io_ops_per_s=12537.45 batch_us_p50=71.146 batch_us_p95=85.697 batch_us_p99=112.056 io_reads=8192 io_read_bytes=4194304 io_batches=8192 os_read_bytes=4194304
+raw_uring_512B qd=128 verified=8192 ops_per_s=278008.34 io_ops_per_s=278008.34 batch_us_p50=439.270 batch_us_p95=585.698 batch_us_p99=642.151 io_reads=8192 io_read_bytes=4194304 io_batches=64 os_read_bytes=4194304
+raw_pool_512B rings=8 qd_per_ring=64 buffers_registered=true qd=512 verified=8192 ops_per_s=265642.17 io_ops_per_s=265642.17 batch_us_p50=1704.073 batch_us_p95=5359.598 batch_us_p99=5359.598 io_reads=8192 io_read_bytes=4194304 io_batches=128 os_read_bytes=4194304
+cold_pool_tx_hash_to_number rings=8 qd_per_ring=64 buffers_registered=true qd=512 verified=8192 ops_per_s=202297.67 io_ops_per_s=202297.67 batch_us_p50=1998.930 batch_us_p95=5682.585 batch_us_p99=5682.585 io_reads=8192 io_read_bytes=4194304 io_batches=128 os_read_bytes=4194304
+pool_comparison rings=8 raw_iops=265642.17 verified_tx_per_s=202297.67 pct_of_raw_iops=76.1542 sector_iops_pct_of_raw=76.1542 reads_per_tx=1.000000
+dir=bench-compare/target/v2-sweep-26072-r16 io_uring=true o_direct=true blocks=500 txs_per_block=100 commit_batch=16 reads=8192 raw_mib=64 tx_epoch_cap=1048576 blocks_per_epoch=500000
+ingest commits=32 commit_seconds=0.185851 blocks_per_s=2690.33 tx_per_s=269033.40 logical_bytes=46288000 os_write_bytes=30852096 os_wa=0.6665
+through_checkpoint checkpoint_ms=29.651 os_write_bytes=37895680 os_wa=0.8187 io_write_bytes=37768704 io_wa=0.8160 io_syncs=358 l0_entries=0
+footprint file_bytes=37621760 allocated_bytes=37675008 active_bytes=37621248 index_bytes=7034880 static_bytes=30577664 locator_ram_bytes=516910 rss_bytes=37236736 peak_rss_bytes=37236736
+tx_index epochs=1 disk_bytes=2104832 disk_bytes_per_tx=42.0966 locator_ram_bytes=137166 locator_ram_bytes_per_tx=2.7433
+clean_reopen_ms=3.273 under_5ms=true io_read_bytes=687104
+cold_tx_hash_to_number qd=1 verified=8192 ops_per_s=13428.67 io_ops_per_s=13428.67 batch_us_p50=71.456 batch_us_p95=81.981 batch_us_p99=96.694 io_reads=8192 io_read_bytes=4194304 io_batches=8192 os_read_bytes=4194304
+cold_tx_hash_to_number qd=128 verified=8192 ops_per_s=227548.10 io_ops_per_s=227548.10 batch_us_p50=533.681 batch_us_p95=737.933 batch_us_p99=912.902 io_reads=8192 io_read_bytes=4194304 io_batches=64 os_read_bytes=4194304
+raw_uring_512B qd=1 verified=8192 ops_per_s=13717.35 io_ops_per_s=13717.35 batch_us_p50=70.024 batch_us_p95=82.332 batch_us_p99=99.648 io_reads=8192 io_read_bytes=4194304 io_batches=8192 os_read_bytes=4194304
+raw_uring_512B qd=128 verified=8192 ops_per_s=280996.36 io_ops_per_s=280996.36 batch_us_p50=431.739 batch_us_p95=611.035 batch_us_p99=672.406 io_reads=8192 io_read_bytes=4194304 io_batches=64 os_read_bytes=4194304
+raw_pool_512B rings=16 qd_per_ring=64 buffers_registered=true qd=1024 verified=8192 ops_per_s=309619.88 io_ops_per_s=309619.88 batch_us_p50=3282.231 batch_us_p95=3618.178 batch_us_p99=3618.178 io_reads=8192 io_read_bytes=4194304 io_batches=128 os_read_bytes=4194304
+cold_pool_tx_hash_to_number rings=16 qd_per_ring=64 buffers_registered=true qd=1024 verified=8192 ops_per_s=235018.87 io_ops_per_s=235018.87 batch_us_p50=3968.357 batch_us_p95=6594.105 batch_us_p99=6594.105 io_reads=8192 io_read_bytes=4194304 io_batches=128 os_read_bytes=4194304
+pool_comparison rings=16 raw_iops=309619.88 verified_tx_per_s=235018.87 pct_of_raw_iops=75.9056 sector_iops_pct_of_raw=75.9056 reads_per_tx=1.000000

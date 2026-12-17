@@ -1,0 +1,106 @@
+{
+  "blocks": 2000,
+  "txs_per_block": 200,
+  "commit_batch": 32,
+  "queries": 4096,
+  "qd": 128,
+  "parity_queries_verified": 28672,
+  "arm_a_v2": {
+    "name": "arm_a_v2_nippyjar_rocksdb",
+    "io_mode": "NippyJar+RocksDB",
+    "blocks": 2000,
+    "total_txs": 400000,
+    "ingest_secs": 2.885516725,
+    "ingest_tx_per_sec": 138623.35176726448,
+    "disk_bytes": 124950203,
+    "os_write_bytes": 161476608,
+    "logical_bytes": 106345129,
+    "write_amp": 1.5184203500284437,
+    "peak_rss_kib": 437948,
+    "reopen_ms": 4.860066,
+    "tx_hash_to_number": {
+      "qd1_p50_us": 1.852,
+      "qd1_p99_us": 349.714,
+      "batched_qd_iops": 779305.0372291292
+    },
+    "full_tx_by_hash": {
+      "qd1_p50_us": 3.1319999999999997,
+      "qd1_p99_us": 750.713,
+      "batched_qd_iops": 444188.51551460696
+    },
+    "header_by_number": {
+      "qd1_p50_us": 0.40900000000000003,
+      "qd1_p99_us": 0.586,
+      "batched_qd_iops": 2639671.897032174
+    },
+    "account_history": {
+      "qd1_p50_us": 1.071,
+      "qd1_p99_us": 2.0999999999999996,
+      "batched_qd_iops": 895961.1096880826
+    },
+    "storage_history": {
+      "qd1_p50_us": 1.288,
+      "qd1_p99_us": 99.01,
+      "batched_qd_iops": 770544.4340392519
+    },
+    "account_changeset": {
+      "qd1_p50_us": 0.73,
+      "qd1_p99_us": 1.0130000000000001,
+      "batched_qd_iops": 1313340.376719631
+    },
+    "storage_changeset": {
+      "qd1_p50_us": 0.657,
+      "qd1_p99_us": 0.948,
+      "batched_qd_iops": 1420651.6129390285
+    }
+  },
+  "arm_b_v3_history": {
+    "name": "arm_b_v3_history_evmdb_archive",
+    "io_mode": "UringDirect",
+    "blocks": 2000,
+    "total_txs": 400000,
+    "ingest_secs": 2.281200359,
+    "ingest_tx_per_sec": 175346.28136537128,
+    "disk_bytes": 58453504,
+    "os_write_bytes": 58997760,
+    "logical_bytes": 106345129,
+    "write_amp": 0.5547763264267609,
+    "peak_rss_kib": 440004,
+    "reopen_ms": 5.729382,
+    "tx_hash_to_number": {
+      "qd1_p50_us": 400.281,
+      "qd1_p99_us": 789.5680000000001,
+      "batched_qd_iops": 109385.43598081163
+    },
+    "full_tx_by_hash": {
+      "qd1_p50_us": 1586.6879999999999,
+      "qd1_p99_us": 2022.5500000000002,
+      "batched_qd_iops": 11783.584290451085
+    },
+    "header_by_number": {
+      "qd1_p50_us": 496.79300000000006,
+      "qd1_p99_us": 843.177,
+      "batched_qd_iops": 107354.73503443935
+    },
+    "account_history": {
+      "qd1_p50_us": 466.87,
+      "qd1_p99_us": 820.876,
+      "batched_qd_iops": 84390.17119873066
+    },
+    "storage_history": {
+      "qd1_p50_us": 380.22499999999997,
+      "qd1_p99_us": 824.5210000000001,
+      "batched_qd_iops": 68545.96749311248
+    },
+    "account_changeset": {
+      "qd1_p50_us": 443.27,
+      "qd1_p99_us": 810.767,
+      "batched_qd_iops": 109274.56389351247
+    },
+    "storage_changeset": {
+      "qd1_p50_us": 465.236,
+      "qd1_p99_us": 829.898,
+      "batched_qd_iops": 70437.61985229286
+    }
+  }
+}

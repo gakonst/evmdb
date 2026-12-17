@@ -1,0 +1,13 @@
+[package]
+name = "archive-bench"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+archive-engine = { path = "../../crates/archive-engine" }
+archive-io = { path = "../../crates/archive-io" }
+archive-primitives = { path = "../../crates/archive-primitives" }

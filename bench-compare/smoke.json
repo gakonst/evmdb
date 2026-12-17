@@ -1,0 +1,131 @@
+{
+  "allocated_bytes": 9424896,
+  "backend": "RethRocksBaseline + RethNippyBaseline",
+  "cold_accounts": 100000,
+  "cold_policy": "fresh reader + POSIX_FADV_DONTNEED per point or batch; application QD",
+  "crash_reopen_ms": 56.620821,
+  "directory": "target/smoke-final",
+  "disk_bytes": 9320971,
+  "hot_accounts": 64,
+  "ingest": {
+    "blocks_per_s": 335.636012866828,
+    "commit_seconds": 0.595883613,
+    "logical_bytes": 11986040,
+    "logical_mb_per_s": 20.114733378311577,
+    "peak_rss_bytes": 16371712,
+    "steady_rss_bytes": 16371712,
+    "syscw": 3426,
+    "tx_per_s": 16781.8006433414,
+    "wall_seconds_with_generation": 0.604696242,
+    "write_amplification": 2.035007391932615,
+    "write_bytes": 24391680
+  },
+  "num_blocks": 200,
+  "reader_end_rss_bytes": 15065088,
+  "reader_peak_rss_bytes": 21086208,
+  "reads": [
+    {
+      "operation": "tx_hash_to_number",
+      "qd1": {
+        "lookups_per_s": 7652.561282368391,
+        "p50_us": 104.645,
+        "p95_us": 143.953,
+        "p99_us": 177.633,
+        "read_bytes": 2592768,
+        "samples": 128
+      },
+      "qd128": {
+        "lookups_per_s": 44343.670374097754,
+        "read_bytes": 503808,
+        "samples": 128
+      }
+    },
+    {
+      "operation": "tx_hash_to_tx_receipt",
+      "qd1": {
+        "lookups_per_s": 919.0808347247236,
+        "p50_us": 887.124,
+        "p95_us": 1717.383,
+        "p99_us": 5713.711,
+        "read_bytes": 89673728,
+        "samples": 128
+      },
+      "qd128": {
+        "lookups_per_s": 42280.72817984108,
+        "read_bytes": 4386816,
+        "samples": 128
+      }
+    },
+    {
+      "operation": "account_history",
+      "qd1": {
+        "lookups_per_s": 8455.658526686058,
+        "p50_us": 103.032,
+        "p95_us": 186.376,
+        "p99_us": 330.419,
+        "read_bytes": 1544192,
+        "samples": 128
+      },
+      "qd128": {
+        "lookups_per_s": 56390.84494632296,
+        "read_bytes": 233472,
+        "samples": 128
+      }
+    },
+    {
+      "operation": "storage_history",
+      "qd1": {
+        "lookups_per_s": 6015.820385650745,
+        "p50_us": 115.24,
+        "p95_us": 167.869,
+        "p99_us": 1912.702,
+        "read_bytes": 1687552,
+        "samples": 128
+      },
+      "qd128": {
+        "lookups_per_s": 35054.394561310684,
+        "read_bytes": 823296,
+        "samples": 128
+      }
+    },
+    {
+      "operation": "account_changeset",
+      "qd1": {
+        "lookups_per_s": 2269.9736399311064,
+        "p50_us": 408.135,
+        "p95_us": 661.009,
+        "p99_us": 819.483,
+        "read_bytes": 44670976,
+        "samples": 128
+      },
+      "qd128": {
+        "lookups_per_s": 102202.62628811238,
+        "read_bytes": 663552,
+        "samples": 128
+      }
+    },
+    {
+      "operation": "storage_changeset",
+      "qd1": {
+        "lookups_per_s": 1692.6072614147417,
+        "p50_us": 511.277,
+        "p95_us": 735.809,
+        "p99_us": 2704.435,
+        "read_bytes": 61214720,
+        "samples": 128
+      },
+      "qd128": {
+        "lookups_per_s": 84419.57584439362,
+        "read_bytes": 2420736,
+        "samples": 128
+      }
+    }
+  ],
+  "recovery_and_checkpoint_syscw": 38,
+  "recovery_and_checkpoint_write_bytes": 1966080,
+  "seed": 42,
+  "slots_per_tx": 3,
+  "total_write_amplification": 2.1990382144561504,
+  "total_write_bytes": 26357760,
+  "txs_per_block": 50
+}
