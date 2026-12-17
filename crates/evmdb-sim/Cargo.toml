@@ -1,0 +1,15 @@
+[package]
+name = "evmdb-sim"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+tempodb-primitives = { path = "../primitives" }
+tempodb-io = { path = "../io" }
+tempodb-r3 = { path = "../r3" }
+evmdb-disk = { path = "../evmdb-disk" }
+evmdb-trie = { path = "../evmdb-trie" }

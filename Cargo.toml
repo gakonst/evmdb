@@ -12,6 +12,9 @@ members = [
     "crates/engine",
     "crates/sim",
     "bin/tempodb-sim",
+    "crates/evmdb-disk",
+    "crates/evmdb-trie",
+    "crates/evmdb-sim",
     "bin/tempodb-bench",
 ]
 

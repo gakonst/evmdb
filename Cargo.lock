@@ -3,6 +3,35 @@
 version = 4
 
 [[package]]
+name = "evmdb-disk"
+version = "0.1.0"
+dependencies = [
+ "tempodb-io",
+ "tempodb-pages",
+ "tempodb-primitives",
+]
+
+[[package]]
+name = "evmdb-sim"
+version = "0.1.0"
+dependencies = [
+ "evmdb-disk",
+ "evmdb-trie",
+ "tempodb-io",
+ "tempodb-primitives",
+ "tempodb-r3",
+]
+
+[[package]]
+name = "evmdb-trie"
+version = "0.1.0"
+dependencies = [
+ "tempodb-io",
+ "tempodb-primitives",
+ "tempodb-r3",
+]
+
+[[package]]
 name = "tempodb-bench"
 version = "0.1.0"
 dependencies = [

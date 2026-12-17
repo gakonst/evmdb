@@ -1,0 +1,13 @@
+[package]
+name = "evmdb-disk"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+tempodb-primitives = { path = "../primitives" }
+tempodb-io = { path = "../io" }
+tempodb-pages = { path = "../pages" }
