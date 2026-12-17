@@ -371,6 +371,7 @@ impl<B: MerkleSlabBackend> EngineTreeOverlay<B> {
         self.canonical_index.clear();
         self.canonical_chain.push(finalized);
         self.canonical_index.insert(head_hash, 0);
+        self.in_flight = self.extract_descendants(head_hash);
         Ok(meta)
     }
 
