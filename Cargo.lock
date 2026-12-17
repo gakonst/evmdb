@@ -7,8 +7,16 @@ name = "evmdb-disk"
 version = "0.1.0"
 dependencies = [
  "tempodb-io",
- "tempodb-pages",
  "tempodb-primitives",
+]
+
+[[package]]
+name = "evmdb-radix"
+version = "0.1.0"
+dependencies = [
+ "tempodb-io",
+ "tempodb-primitives",
+ "tempodb-r3",
 ]
 
 [[package]]
@@ -16,6 +24,7 @@ name = "evmdb-sim"
 version = "0.1.0"
 dependencies = [
  "evmdb-disk",
+ "evmdb-radix",
  "evmdb-trie",
  "tempodb-io",
  "tempodb-primitives",

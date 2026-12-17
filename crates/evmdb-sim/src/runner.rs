@@ -1,3 +1,4 @@
+#![allow(clippy::needless_range_loop)]
 //! Full deterministic simulation lifecycle runner for `evmdb-disk` + `evmdb-trie`.
 //!
 //! Tests multi-block Ethereum + TIP-20 state/KV mutations, EngineTree multi-branch forks

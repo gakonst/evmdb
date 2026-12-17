@@ -12,4 +12,5 @@ tempodb-primitives = { path = "../primitives" }
 tempodb-io = { path = "../io" }
 tempodb-r3 = { path = "../r3" }
 evmdb-disk = { path = "../evmdb-disk" }
+evmdb-radix = { path = "../evmdb-radix" }
 evmdb-trie = { path = "../evmdb-trie" }

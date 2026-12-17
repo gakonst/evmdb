@@ -6,8 +6,8 @@ use crate::batch_io::{ActiveIoBackend, BatchIoReader, MAX_IO_BATCH_SIZE};
 use crate::index::{FingerprintIndex, SlabLocation, key_hash};
 use crate::l0::{ForkId, ForkOverlayStack, KvOpt, L0Memtable, LookupState};
 use crate::slab::{
-    SectorLookup, SlabCursor, SlabEntry, SlabMeta, decode_large_entry, lookup_in_sector, open_slab,
-    slab_path, write_slab,
+    BulkSlabWriter, SectorLookup, SlabCursor, SlabEntry, SlabMeta, decode_large_entry,
+    lookup_in_sector, open_slab, open_slab_trailer_only, slab_path, write_slab,
 };
 use crate::superblock::{DiskSuperblock, SlabDescriptor, sync_dir};
 use core::cmp::{Ordering as CmpOrdering, Reverse};
@@ -39,6 +39,21 @@ impl Default for StoreConfig {
             o_direct: true,
             l1_compaction_trigger: 8,
             background_worker: true,
+        }
+    }
+}
+
+impl StoreConfig {
+    /// Preset tuned for fast snapshot migration / bulk ingest:
+    /// disables intermediate L1 -> L2 auto-compactions (`l1_compaction_trigger: 0`)
+    /// and background worker threads (`background_worker: false`) so large L0 flushes
+    /// or `EvmdbDiskStore::bulk_ingest_l2_slab` stream directly to NVMe without stalling.
+    pub fn bulk_ingest() -> Self {
+        Self {
+            max_batch_size: MAX_IO_BATCH_SIZE,
+            o_direct: true,
+            l1_compaction_trigger: 0,
+            background_worker: false,
         }
     }
 }
@@ -126,10 +141,9 @@ struct DiskMetadata {
     superblock: DiskSuperblock,
     superblock_file: File,
     /// Active slabs indexed by `slab_id`.
+    /// Compact trailer hashes are intentionally NOT retained permanently in RAM;
+    /// surviving uncompacted L1 slab trailers are read on-the-fly during compaction.
     slabs: HashMap<u64, SlabMeta>,
-    /// In-RAM trailer `(key_hash, sector_idx)` per active slab so compaction index rebuilds
-    /// never need to re-read surviving L1 slab trailers from disk.
-    slab_hashes: HashMap<u64, Vec<(u64, u32)>>,
 }
 
 #[derive(Debug)]
@@ -215,7 +229,6 @@ impl EvmdbDiskStore {
             .sum();
         let mut index = FingerprintIndex::with_capacity(total_entries.max(64));
         let mut slabs = HashMap::with_capacity(superblock.slabs.len());
-        let mut slab_hashes = HashMap::with_capacity(superblock.slabs.len());
         let io = BatchIoReader::new(config.max_batch_size, config.o_direct);
 
         let mut active_ids = HashSet::with_capacity(superblock.slabs.len());
@@ -225,9 +238,9 @@ impl EvmdbDiskStore {
                 return Err(Error::Corrupt("slab entry_count differs from superblock"));
             }
             index.insert_slab_entries(meta.slab_id, meta.level, &entries)?;
+            drop(entries);
             io.register_slab(meta.slab_id, meta.path.clone())?;
             active_ids.insert(meta.slab_id);
-            slab_hashes.insert(meta.slab_id, entries);
             slabs.insert(meta.slab_id, meta);
         }
 
@@ -248,7 +261,6 @@ impl EvmdbDiskStore {
                 superblock,
                 superblock_file,
                 slabs,
-                slab_hashes,
             }),
             flush_serial: Mutex::new(()),
             compact_serial: Mutex::new(()),
@@ -1135,6 +1147,145 @@ impl EvmdbDiskStore {
         Ok(FlushHandle { rx: reply_rx })
     }
 
+    /// Streaming sorted bulk-ingest directly into an immutable level-2 slab file.
+    ///
+    /// Bypasses L0 memtable buffering and intermediate L1 -> L2 compactions entirely:
+    /// streams strictly sorted `(table_id, key, Option<value>)` entries directly through
+    /// `BulkSlabWriter` into a level-2 slab file, registers it with the DRAM fingerprint
+    /// index (immediately freeing temporary trailer hashes), and flips the superblock ONCE.
+    ///
+    /// Enforces the Static Files = WAL invariant (`checkpoint_block <= static_file_tip`).
+    pub fn bulk_ingest_l2_slab<I>(
+        &self,
+        entries: I,
+        checkpoint_block: u64,
+        checkpoint_hash: H256,
+        state_root: H256,
+        static_file_tip: u64,
+    ) -> Result<CheckpointReceipt>
+    where
+        I: IntoIterator<Item = SlabEntry>,
+    {
+        if checkpoint_block > static_file_tip {
+            return Err(Error::InvalidInput(
+                "checkpoint_block exceeds static_file_tip (Static Files = WAL invariant)",
+            ));
+        }
+
+        let _serial = self
+            .inner
+            .flush_serial
+            .lock()
+            .map_err(|_| Error::Corrupt("flush_serial lock poisoned"))?;
+
+        let mut iter = entries.into_iter();
+        let Some(first) = iter.next() else {
+            let generation = {
+                let mut meta = self
+                    .inner
+                    .meta
+                    .lock()
+                    .map_err(|_| Error::Corrupt("meta lock poisoned"))?;
+                let mut next_sb = meta.superblock.clone();
+                next_sb.generation = next_sb.generation.saturating_add(1);
+                next_sb.checkpoint_block = checkpoint_block;
+                next_sb.checkpoint_hash = checkpoint_hash;
+                next_sb.state_root = state_root;
+                next_sb.write_slot_and_sync(&meta.superblock_file)?;
+                meta.superblock = next_sb;
+                meta.superblock.generation
+            };
+            return Ok(CheckpointReceipt {
+                generation,
+                checkpoint_block,
+                checkpoint_hash,
+                state_root,
+                flushed_slab_id: None,
+                flushed_entries: 0,
+                flushed_bytes: 0,
+            });
+        };
+
+        // Reserve monotonic slab_id outside the write loop.
+        let slab_id = {
+            let mut meta = self
+                .inner
+                .meta
+                .lock()
+                .map_err(|_| Error::Corrupt("meta lock poisoned"))?;
+            let id = meta.superblock.next_slab_id;
+            meta.superblock.next_slab_id = id
+                .checked_add(1)
+                .ok_or(Error::InvalidConfig("slab_id overflow"))?;
+            id
+        };
+
+        let expected = iter.size_hint().0.saturating_add(1);
+        let mut writer = BulkSlabWriter::create_with_capacity(
+            &self.inner.dir,
+            slab_id,
+            2,
+            checkpoint_block,
+            expected,
+        )?;
+        writer.push(first.0, &first.1, first.2.as_deref())?;
+        for (table_id, key, value) in iter {
+            writer.push(table_id, &key, value.as_deref())?;
+        }
+        let written = writer.finish()?;
+
+        let flushed_entries = written.meta.entry_count;
+        let flushed_bytes = written.meta.file_size;
+        self.inner
+            .telemetry
+            .flush_bytes_written
+            .fetch_add(flushed_bytes, Ordering::Relaxed);
+
+        // Register slab with IO reader & DRAM fingerprint index, then immediately drop
+        // index_entries so permanent RAM holds ONLY the compact 8 B/slot FingerprintIndex.
+        self.inner
+            .io
+            .register_slab(slab_id, written.meta.path.clone())?;
+        {
+            let mut index = self
+                .inner
+                .index
+                .write()
+                .map_err(|_| Error::Corrupt("index write lock poisoned"))?;
+            index.insert_slab_entries(slab_id, 2, &written.index_entries)?;
+        }
+        drop(written.index_entries);
+
+        // Flip alternating superblock slot ONCE.
+        let generation = {
+            let mut meta = self
+                .inner
+                .meta
+                .lock()
+                .map_err(|_| Error::Corrupt("meta lock poisoned"))?;
+            let mut next_sb = meta.superblock.clone();
+            next_sb.generation = next_sb.generation.saturating_add(1);
+            next_sb.checkpoint_block = checkpoint_block;
+            next_sb.checkpoint_hash = checkpoint_hash;
+            next_sb.state_root = state_root;
+            next_sb.slabs.push(written.meta.descriptor());
+            next_sb.write_slot_and_sync(&meta.superblock_file)?;
+            meta.superblock = next_sb;
+            meta.slabs.insert(slab_id, written.meta);
+            meta.superblock.generation
+        };
+
+        Ok(CheckpointReceipt {
+            generation,
+            checkpoint_block,
+            checkpoint_hash,
+            state_root,
+            flushed_slab_id: Some(slab_id),
+            flushed_entries,
+            flushed_bytes,
+        })
+    }
+
     /// Synchronously compact all current L1 + L2 slabs into a single bottom-level L2 slab,
     /// dropping tombstones, atomically swapping the DRAM fingerprint index + superblock,
     /// and garbage-collecting obsolete slab files after the superblock flip.
@@ -1323,6 +1474,7 @@ fn execute_flush(
             .map_err(|_| Error::Corrupt("index write lock poisoned"))?;
         index.insert_slab_entries(slab_id, 1, &written.index_entries)?;
     }
+    drop(written.index_entries);
 
     let generation = {
         let mut meta = inner
@@ -1337,7 +1489,6 @@ fn execute_flush(
         next_sb.slabs.push(written.meta.descriptor());
         next_sb.write_slot_and_sync(&meta.superblock_file)?;
         meta.superblock = next_sb;
-        meta.slab_hashes.insert(slab_id, written.index_entries);
         meta.slabs.insert(slab_id, written.meta);
         meta.superblock.generation
     };
@@ -1395,14 +1546,12 @@ fn execute_compaction(inner: &StoreInner) -> Result<Option<CompactionStats>> {
         cursors.push(SlabCursor::open_all(sm)?);
     }
 
-    // K-way merge across all input slabs (priority = cursor index, 0 = newest).
-    let (merged_live, tombstones_dropped) = kway_merge_drop_tombstones(&mut cursors)?;
+    // Stream k-way merge across all input slabs directly into the new compacted L2 slab
+    // (dropping tombstones without materializing the entire DB in RAM).
+    let (written_opt, tombstones_dropped) =
+        stream_kway_merge_into_l2(&inner.dir, new_slab_id, checkpoint_block, &mut cursors)?;
 
-    // Write the new compacted L2 slab (if any live entries survived).
-    let written_opt = if merged_live.is_empty() {
-        None
-    } else {
-        let w = write_slab(&inner.dir, new_slab_id, 2, checkpoint_block, merged_live)?;
+    if let Some(ref w) = written_opt {
         inner
             .telemetry
             .compaction_bytes_written
@@ -1410,16 +1559,16 @@ fn execute_compaction(inner: &StoreInner) -> Result<Option<CompactionStats>> {
         inner
             .io
             .register_slab(w.meta.slab_id, w.meta.path.clone())?;
-        Some(w)
-    };
+    }
 
     let live_entries = written_opt.as_ref().map_or(0, |w| w.meta.entry_count);
     let bytes_written = written_opt.as_ref().map_or(0, |w| w.meta.file_size);
     let output_slab_id = written_opt.as_ref().map(|w| w.meta.slab_id);
 
     // Commit compaction atomically: build fresh consolidated FingerprintIndex for
-    // (any L1 slabs flushed concurrently during compaction + new L2 slab), flip superblock,
-    // swap index, then GC obsolete slabs after superblock flip.
+    // (any L1 slabs flushed concurrently during compaction + new L2 slab) by reading
+    // compact slab trailers on-the-fly from disk, flip superblock, swap index, then GC
+    // obsolete slabs after superblock flip.
     let obsolete_paths: Vec<(u64, PathBuf)> = {
         let mut meta = inner
             .meta
@@ -1438,7 +1587,7 @@ fn execute_compaction(inner: &StoreInner) -> Result<Option<CompactionStats>> {
             surviving_descs.push(w.meta.descriptor());
         }
 
-        // Build consolidated 1-segment FingerprintIndex.
+        // Build consolidated 1-segment FingerprintIndex without retaining trailer hashes in RAM.
         let mut new_index = FingerprintIndex::with_capacity(total_entries.max(64));
         if let Some(ref w) = written_opt {
             new_index.insert_slab_entries(w.meta.slab_id, 2, &w.index_entries)?;
@@ -1447,9 +1596,13 @@ fn execute_compaction(inner: &StoreInner) -> Result<Option<CompactionStats>> {
             if Some(desc.slab_id) == output_slab_id {
                 continue;
             }
-            if let Some(entries) = meta.slab_hashes.get(&desc.slab_id) {
-                new_index.insert_slab_entries(desc.slab_id, desc.level, entries)?;
+            let entries = open_slab_trailer_only(&inner.dir, desc.slab_id)?;
+            if entries.len() as u64 != desc.entry_count {
+                return Err(Error::Corrupt(
+                    "surviving slab trailer entry_count differs from superblock",
+                ));
             }
+            new_index.insert_slab_entries(desc.slab_id, desc.level, &entries)?;
         }
 
         // Flip alternating superblock slot + fsync FIRST (crash-safe commit point).
@@ -1471,14 +1624,12 @@ fn execute_compaction(inner: &StoreInner) -> Result<Option<CompactionStats>> {
         // Update active metadata maps and collect obsolete slab paths for post-flip GC.
         let mut obsolete = Vec::with_capacity(compacted_ids.len());
         for &old_id in &compacted_ids {
-            meta.slab_hashes.remove(&old_id);
             if let Some(old_meta) = meta.slabs.remove(&old_id) {
                 obsolete.push((old_id, old_meta.path));
             }
         }
         if let Some(w) = written_opt {
             let sid = w.meta.slab_id;
-            meta.slab_hashes.insert(sid, w.index_entries);
             meta.slabs.insert(sid, w.meta);
         }
         obsolete
@@ -1534,7 +1685,12 @@ impl PartialOrd for CompactionHeapItem {
     }
 }
 
-fn kway_merge_drop_tombstones(cursors: &mut [SlabCursor]) -> Result<(Vec<SlabEntry>, u64)> {
+fn stream_kway_merge_into_l2(
+    dir: &Path,
+    slab_id: u64,
+    checkpoint_block: u64,
+    cursors: &mut [SlabCursor],
+) -> Result<(Option<crate::slab::WrittenSlab>, u64)> {
     let mut heap: BinaryHeap<Reverse<CompactionHeapItem>> = BinaryHeap::new();
     for (prio, cur) in cursors.iter_mut().enumerate() {
         if let Some((tid, k, v)) = cur.next_entry()? {
@@ -1547,7 +1703,7 @@ fn kway_merge_drop_tombstones(cursors: &mut [SlabCursor]) -> Result<(Vec<SlabEnt
         }
     }
 
-    let mut out = Vec::new();
+    let mut writer: Option<BulkSlabWriter> = None;
     let mut tombstones_dropped = 0u64;
 
     while let Some(Reverse(winner)) = heap.pop() {
@@ -1580,12 +1736,25 @@ fn kway_merge_drop_tombstones(cursors: &mut [SlabCursor]) -> Result<(Vec<SlabEnt
         }
 
         match winner.value {
-            Some(v) => out.push((winner.table_id, winner.key, Some(v))),
+            Some(v) => {
+                let w = match writer.as_mut() {
+                    Some(w) => w,
+                    None => {
+                        writer = Some(BulkSlabWriter::create(dir, slab_id, 2, checkpoint_block)?);
+                        writer.as_mut().ok_or(Error::Closed)?
+                    }
+                };
+                w.push(winner.table_id, &winner.key, Some(&v))?;
+            }
             None => tombstones_dropped += 1,
         }
     }
 
-    Ok((out, tombstones_dropped))
+    let written_opt = match writer {
+        Some(w) => Some(w.finish()?),
+        None => None,
+    };
+    Ok((written_opt, tombstones_dropped))
 }
 
 fn background_loop(
@@ -2171,6 +2340,257 @@ mod tests {
         ));
 
         drop(recovered);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bulk_ingest_l2_slab_correctness_reopen_and_compact_ram() {
+        let dir = fresh_dir("bulk_ingest_l2");
+        let cfg = StoreConfig::bulk_ingest();
+        assert_eq!(cfg.l1_compaction_trigger, 0);
+        assert!(!cfg.background_worker);
+
+        let store = EvmdbDiskStore::open_with_config(&dir, cfg.clone()).unwrap();
+
+        // WAL invariant refusal on bulk_ingest_l2_slab.
+        let err = store
+            .bulk_ingest_l2_slab(
+                core::iter::once((0u8, b"k0".to_vec(), Some(b"v0".to_vec()))),
+                200,
+                H256([1; 32]),
+                H256([2; 32]),
+                100,
+            )
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidInput(_)));
+        assert_eq!(store.superblock_generation(), 0);
+        assert!(store.active_slab_descriptors().unwrap().is_empty());
+
+        // Unsorted stream must fail cleanly without flipping superblock or leaving .tmp files.
+        let unsorted = vec![
+            (0u8, b"k_b".to_vec(), Some(b"vb".to_vec())),
+            (0u8, b"k_a".to_vec(), Some(b"va".to_vec())),
+        ];
+        assert!(matches!(
+            store.bulk_ingest_l2_slab(unsorted, 100, H256([1; 32]), H256([2; 32]), 100),
+            Err(Error::InvalidInput(_))
+        ));
+        assert_eq!(store.superblock_generation(), 0);
+        assert!(store.active_slab_descriptors().unwrap().is_empty());
+
+        // Stream 10,000 sorted entries across 2 tables (including large multi-sector bytecode values)
+        // directly into a single L2 slab with ZERO L0 buffering and ONE superblock flip.
+        let n_per_table = 5_000usize;
+        let entries = (0u8..2).flat_map(move |tid| {
+            (0..n_per_table).map(move |i| {
+                let key = format!("k_{i:06}").into_bytes();
+                let val = if tid == 1 && i % 1000 == 0 {
+                    vec![(i / 1000) as u8 + 1; 4_500] // large multi-sector entry
+                } else {
+                    format!("v_{tid}_{i:06}").into_bytes()
+                };
+                (tid, key, Some(val))
+            })
+        });
+
+        let rcpt = store
+            .bulk_ingest_l2_slab(entries, 1_000, H256([0xAA; 32]), H256([0xBB; 32]), 1_000)
+            .unwrap();
+
+        let total = (n_per_table * 2) as u64;
+        assert_eq!(rcpt.generation, 1);
+        assert_eq!(rcpt.checkpoint_block, 1_000);
+        assert_eq!(rcpt.checkpoint_hash, H256([0xAA; 32]));
+        assert_eq!(rcpt.state_root, H256([0xBB; 32]));
+        assert_eq!(rcpt.flushed_entries, total);
+        let l2_id = rcpt.flushed_slab_id.unwrap();
+
+        // Exactly 1 active L2 slab, 0 L0 bytes, single-segment FingerprintIndex <= 10.5 B/key,
+        // and zero permanent slab_hashes RAM!
+        let descs = store.active_slab_descriptors().unwrap();
+        assert_eq!(descs.len(), 1);
+        assert_eq!(descs[0].slab_id, l2_id);
+        assert_eq!(descs[0].level, 2);
+        assert_eq!(descs[0].entry_count, total);
+
+        let tel = store.telemetry();
+        assert_eq!(tel.l0_bytes, 0);
+        assert_eq!(tel.active_slabs, 1);
+        assert_eq!(store.inner.index.read().unwrap().segment_count(), 1);
+        let bytes_per_key = tel.index_bytes as f64 / total as f64;
+        assert!(
+            bytes_per_key <= 10.5,
+            "expected compact <= 10.5 B/key in DRAM index, got {bytes_per_key:.2}"
+        );
+
+        // Verify point lookups, batched get, large values, and range scan directly on L2 slab.
+        assert_eq!(
+            store.get(0, b"k_000000").unwrap(),
+            Some(b"v_0_000000".to_vec())
+        );
+        assert_eq!(store.get(1, b"k_002000").unwrap(), Some(vec![3u8; 4_500]));
+        assert_eq!(store.get(0, b"missing").unwrap(), None);
+
+        let scan_t0: Vec<_> = store
+            .scan_range(0, b"k_004995", Some(b"k_005000"))
+            .unwrap()
+            .collect::<Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(scan_t0.len(), 5);
+        assert_eq!(scan_t0[0], (b"k_004995".to_vec(), b"v_0_004995".to_vec()));
+
+        // Empty bulk ingest flips superblock metadata only (no new slab).
+        let empty_rcpt = store
+            .bulk_ingest_l2_slab(
+                core::iter::empty(),
+                1_001,
+                H256([0xCC; 32]),
+                H256([0xDD; 32]),
+                1_001,
+            )
+            .unwrap();
+        assert_eq!(empty_rcpt.generation, 2);
+        assert_eq!(empty_rcpt.flushed_slab_id, None);
+        assert_eq!(store.active_slab_descriptors().unwrap().len(), 1);
+
+        // Drop and reopen from disk; verify full cold durability and parity.
+        drop(store);
+        let reopened = EvmdbDiskStore::open_with_config(&dir, cfg).unwrap();
+        assert_eq!(reopened.checkpoint_block(), 1_001);
+        assert_eq!(reopened.state_root(), H256([0xDD; 32]));
+        assert_eq!(reopened.active_slab_descriptors().unwrap().len(), 1);
+        assert_eq!(reopened.active_slab_descriptors().unwrap()[0].level, 2);
+
+        let probe_keys: Vec<(u8, Vec<u8>)> = (0..200)
+            .map(|i| ((i % 2) as u8, format!("k_{:06}", i * 25).into_bytes()))
+            .collect();
+        let probe_refs: Vec<(u8, &[u8])> = probe_keys
+            .iter()
+            .map(|(t, k)| (*t, k.as_slice()))
+            .collect();
+        let got = reopened.get_batch(&probe_refs).unwrap();
+        for (idx, &(tid, _)) in probe_refs.iter().enumerate() {
+            let i = idx * 25;
+            let expected = if tid == 1 && i % 1000 == 0 {
+                vec![(i / 1000) as u8 + 1; 4_500]
+            } else {
+                format!("v_{tid}_{i:06}").into_bytes()
+            };
+            assert_eq!(got[idx], Some(expected));
+        }
+
+        drop(reopened);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compaction_without_slab_hashes_rebuilds_surviving_l1_from_disk_trailer() {
+        let dir = fresh_dir("compact_no_slab_hashes");
+        let cfg = StoreConfig {
+            max_batch_size: 128,
+            o_direct: true,
+            l1_compaction_trigger: 0,
+            background_worker: false,
+        };
+        let store = Arc::new(EvmdbDiskStore::open_with_config(&dir, cfg.clone()).unwrap());
+
+        // Seed an L2 base slab via bulk_ingest_l2_slab.
+        let base_entries = (0..500usize).map(|i| {
+            (
+                0u8,
+                format!("acct_{i:04}").into_bytes(),
+                Some(format!("base_{i:04}").into_bytes()),
+            )
+        });
+        store
+            .bulk_ingest_l2_slab(base_entries, 10, H256([10; 32]), H256([10; 32]), 10)
+            .unwrap();
+
+        // Flush two L1 slabs updating + deleting subsets of keys.
+        for i in 0..100usize {
+            store
+                .put(
+                    0,
+                    format!("acct_{i:04}").into_bytes(),
+                    format!("l1a_{i:04}").into_bytes(),
+                )
+                .unwrap();
+        }
+        store
+            .flush_checkpoint(20, H256([20; 32]), H256([20; 32]), 20)
+            .unwrap();
+
+        for i in 0..50usize {
+            store
+                .delete(0, format!("acct_{i:04}").into_bytes())
+                .unwrap();
+        }
+        store
+            .flush_checkpoint(30, H256([30; 32]), H256([30; 32]), 30)
+            .unwrap();
+
+        // Run compaction while a concurrent L1 flush lands on another thread so surviving
+        // uncompacted L1 slab(s) exercise open_slab_trailer_only on-the-fly during commit!
+        let writer_store = Arc::clone(&store);
+        let flusher = std::thread::spawn(move || {
+            for round in 0..4u64 {
+                for j in 0..30usize {
+                    let key = format!("surv_{round}_{j:03}").into_bytes();
+                    let val = format!("sval_{round}_{j:03}").into_bytes();
+                    writer_store.put(1, key, val).unwrap();
+                }
+                let blk = 31 + round;
+                writer_store
+                    .flush_checkpoint(blk, H256([blk as u8; 32]), H256([blk as u8; 32]), blk)
+                    .unwrap();
+            }
+        });
+
+        let stats = store.compact_l1_to_l2().unwrap().unwrap();
+        flusher.join().unwrap();
+        assert!(stats.input_slabs >= 3);
+        assert!(stats.tombstones_dropped >= 50);
+
+        // Run one more compaction to merge any surviving L1 slabs cleanly too.
+        let _ = store.compact_l1_to_l2().unwrap();
+
+        // Verify every surviving key, updated key, deleted key, and base key.
+        for i in 0..50usize {
+            assert_eq!(store.get(0, format!("acct_{i:04}").as_bytes()).unwrap(), None);
+        }
+        for i in 50..100usize {
+            assert_eq!(
+                store.get(0, format!("acct_{i:04}").as_bytes()).unwrap(),
+                Some(format!("l1a_{i:04}").into_bytes())
+            );
+        }
+        for i in 100..500usize {
+            assert_eq!(
+                store.get(0, format!("acct_{i:04}").as_bytes()).unwrap(),
+                Some(format!("base_{i:04}").into_bytes())
+            );
+        }
+        for round in 0..4u64 {
+            for j in 0..30usize {
+                assert_eq!(
+                    store
+                        .get(1, format!("surv_{round}_{j:03}").as_bytes())
+                        .unwrap(),
+                    Some(format!("sval_{round}_{j:03}").into_bytes())
+                );
+            }
+        }
+
+        // Reopen from disk and confirm 100% durability.
+        drop(store);
+        let reopened = EvmdbDiskStore::open_with_config(&dir, cfg).unwrap();
+        assert_eq!(reopened.active_slab_descriptors().unwrap().len(), 1);
+        assert_eq!(reopened.active_slab_descriptors().unwrap()[0].level, 2);
+        assert_eq!(reopened.get(0, b"acct_0000").unwrap(), None);
+        assert_eq!(reopened.get(0, b"acct_0075").unwrap(), Some(b"l1a_0075".to_vec()));
+        assert_eq!(reopened.get(1, b"surv_3_029").unwrap(), Some(b"sval_3_029".to_vec()));
+
+        drop(reopened);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

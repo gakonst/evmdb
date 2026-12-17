@@ -2,7 +2,7 @@
 //! (AVX-512F Keccak-256 + persistent `WorkerPool`) with CLOCK subtree re-blinding,
 //! batched O_DIRECT cold reveals via `MerkleSlabBackend`, and fast cold checkpoint/reopen.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
 use tempodb_primitives::{
@@ -13,15 +13,97 @@ use tempodb_r3::{LeafVal, NoopReveal, ParallelR3, R3Shard, R3Stats, RevealProvid
 
 use crate::merkle_slab::{
     ACCOUNT_SCOPE_KEY, DiskMerkleSlabs, MerkleSlabBackend, MerkleSlabStats, PrefixNibbles,
-    RevealQuery, SlabCheckpointMeta, SubtreeSummary,
+    RevealQuery, SlabCheckpointMeta, SlabDirKey, SubtreeSummary,
 };
 
-/// Approximate RAM bytes accounted per resident leaf entry (key + value + BTree node overhead).
+/// Approximate RAM bytes accounted per resident account leaf entry (key + LeafVal + BTree overhead).
 const LEAF_ENTRY_RAM_BYTES: usize = 240;
-/// Approximate RAM bytes accounted per live R3 trie node in RAM.
-const TRIE_NODE_RAM_BYTES: usize = 1024;
+/// Approximate RAM bytes accounted per resident storage slot entry (key + compact SlotVal + BTree overhead).
+const SLOT_ENTRY_RAM_BYTES: usize = 96;
 /// Approximate RAM bytes accounted for a live R3Shard slab frame.
 const LIVE_SHARD_BASE_RAM_BYTES: usize = 4096;
+
+/// Compact 35-byte RLP-encoded Ethereum storage slot value (RLP of U256 is at most 33 bytes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SlotVal {
+    bytes: [u8; 34],
+    len: u8,
+}
+
+impl SlotVal {
+    const EMPTY: Self = Self {
+        bytes: [0u8; 34],
+        len: 0,
+    };
+
+    #[inline]
+    const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    fn encode_u256(val: &U256) -> Self {
+        if val.is_zero() {
+            return Self::EMPTY;
+        }
+        let mut rlp = RlpBuf::<40>::new();
+        rlp.encode_u256(val);
+        let s = rlp.as_slice();
+        let mut bytes = [0u8; 34];
+        bytes[..s.len()].copy_from_slice(s);
+        Self {
+            bytes,
+            len: s.len() as u8,
+        }
+    }
+
+    #[inline]
+    fn from_leaf_val(lv: &LeafVal) -> Result<Self> {
+        let s = lv.as_slice();
+        if s.len() > 34 {
+            return Err(Error::InvalidInput("storage slot RLP exceeds 34 bytes"));
+        }
+        let mut bytes = [0u8; 34];
+        bytes[..s.len()].copy_from_slice(s);
+        Ok(Self {
+            bytes,
+            len: s.len() as u8,
+        })
+    }
+
+    #[inline]
+    fn to_leaf_val(self) -> LeafVal {
+        let mut bytes = [0u8; tempodb_r3::MAX_LEAF_VAL_LEN];
+        let n = self.len as usize;
+        bytes[..n].copy_from_slice(&self.bytes[..n]);
+        LeafVal {
+            bytes,
+            len: self.len,
+        }
+    }
+}
+
+/// Compute inclusive `(lo, hi)` `H256` bounds for a nibble prefix so `BTreeMap::range`
+/// resolves blinded-stub reveals in O(log N + K) instead of O(N) full-bucket scans.
+#[inline]
+fn prefix_h256_bounds(prefix: &[u8]) -> (H256, H256) {
+    let mut lo = [0x00u8; 32];
+    let mut hi = [0xffu8; 32];
+    for (i, &nib) in prefix.iter().enumerate() {
+        let byte = i >> 1;
+        if byte >= 32 {
+            break;
+        }
+        if (i & 1) == 0 {
+            lo[byte] = (nib & 0x0f) << 4;
+            hi[byte] = ((nib & 0x0f) << 4) | 0x0f;
+        } else {
+            lo[byte] = (lo[byte] & 0xf0) | (nib & 0x0f);
+            hi[byte] = (hi[byte] & 0xf0) | (nib & 0x0f);
+        }
+    }
+    (H256(lo), H256(hi))
+}
 
 /// Configuration for `EvmdbTrie`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -161,6 +243,10 @@ pub struct EvmdbTrieStats {
     pub account_shards_evicted: u64,
     pub cold_reveal_batches: u64,
     pub cold_reveal_queries: u64,
+    pub reveal_cache_ram_bytes: usize,
+    pub reveal_cache_entries: usize,
+    pub reveal_cache_hits: u64,
+    pub reveal_cache_evictions: u64,
     pub r3_stats: R3Stats,
     pub slab_stats: MerkleSlabStats,
 }
@@ -351,7 +437,7 @@ impl AccountBucket {
 enum StorageBucket {
     Empty,
     Resident {
-        leaves: BTreeMap<H256, LeafVal>,
+        leaves: BTreeMap<H256, SlotVal>,
         dirty_for_slab: bool,
         clock_ref: bool,
     },
@@ -364,7 +450,7 @@ impl StorageBucket {
     #[inline]
     fn ram_bytes(&self) -> usize {
         match self {
-            Self::Resident { leaves, .. } => leaves.len() * LEAF_ENTRY_RAM_BYTES,
+            Self::Resident { leaves, .. } => leaves.len() * SLOT_ENTRY_RAM_BYTES,
             Self::Empty | Self::Blinded { .. } => 0,
         }
     }
@@ -376,7 +462,7 @@ enum StorageTrieEntry {
     Blinded { storage_root: H256, leaf_count: u32 },
     /// Small/medium resident storage trie hashed via the shared `ParallelR3` engine.
     ResidentSmall {
-        leaves: BTreeMap<H256, LeafVal>,
+        leaves: BTreeMap<H256, SlotVal>,
         storage_root: H256,
         dirty_root: bool,
         dirty_for_slab: bool,
@@ -408,20 +494,487 @@ impl StorageTrieEntry {
     fn ram_bytes(&self) -> usize {
         match self {
             Self::Blinded { .. } => 0,
-            Self::ResidentSmall { leaves, .. } => leaves.len() * LEAF_ENTRY_RAM_BYTES,
+            Self::ResidentSmall { leaves, .. } => leaves.len() * SLOT_ENTRY_RAM_BYTES,
             Self::ResidentLarge { r3, buckets, .. } => {
                 let b_ram: usize = buckets.iter().map(StorageBucket::ram_bytes).sum();
-                b_ram + (r3.total_live_nodes() as usize) * TRIE_NODE_RAM_BYTES
+                b_ram + r3.live_ram_bytes()
             }
         }
     }
 }
 
+// ============================================================================
+// Co-Located Merkle Reveal Cache & Provider Hook
+// ============================================================================
+
+/// Approximate RAM bytes accounted for a cached `SubtreeSummary` hint entry.
+#[inline]
+fn summary_hint_ram_bytes(summary: &SubtreeSummary) -> usize {
+    256 + summary.leaves.len() * core::mem::size_of::<(H256, LeafVal)>()
+}
+
+/// Trait for storage layers (such as a co-located 4 KiB radix page store) that serve
+/// pre-fetched `SubtreeSummary` reveal hints directly from RAM alongside leaf state reads.
+pub trait CoLocatedRevealProvider {
+    /// Lookup pre-fetched leaves matching `query` from RAM, returning `Some(sorted_leaves)`
+    /// on a complete hit (zero additional `merkle_slab` disk reads) or `None` on a miss.
+    fn lookup_reveal_hint(&mut self, query: &RevealQuery) -> Option<Vec<(H256, LeafVal)>>;
+}
+
+#[derive(Debug, Clone)]
+struct CachedHintEntry {
+    #[allow(dead_code)]
+    origin_key: H256,
+    summary: SubtreeSummary,
+    ram_bytes: usize,
+    clock_ref: bool,
+}
+
+enum HintResolution {
+    Hit(Vec<(H256, LeafVal)>),
+    Partial {
+        cached_leaves: Vec<(H256, LeafVal)>,
+        missing_queries: Vec<RevealQuery>,
+    },
+    Miss,
+}
+
+/// Bounded-RAM CLOCK-evictable cache of pre-populated co-located `SubtreeSummary` reveal hints.
+///
+/// When a storage layer reads a co-located 4 KiB radix page containing both leaf state and
+/// subtree summaries, inserting those summaries here allows `EvmdbTrie` and `ParallelR3` to
+/// reveal blinded subtrees directly from RAM with ZERO additional `merkle_slab` disk reads.
+#[derive(Debug, Default, Clone)]
+pub struct CoLocatedRevealCache {
+    entries: BTreeMap<SlabDirKey, CachedHintEntry>,
+    ram_bytes: usize,
+    clock_cursor: usize,
+    hits: u64,
+    evictions: u64,
+}
+
+impl CoLocatedRevealCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    #[inline]
+    pub fn ram_bytes(&self) -> usize {
+        self.ram_bytes
+    }
+
+    #[inline]
+    pub fn hits(&self) -> u64 {
+        self.hits
+    }
+
+    #[inline]
+    pub fn evictions(&self) -> u64 {
+        self.evictions
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.ram_bytes = 0;
+        self.clock_cursor = 0;
+    }
+
+    /// Insert a single co-located `SubtreeSummary` keyed by `(summary.scope_key, summary.prefix)`.
+    pub fn insert_summary(&mut self, origin_key: H256, mut summary: SubtreeSummary) {
+        summary.leaves.sort_by_key(|(k, _)| *k);
+        summary.leaves.dedup_by_key(|(k, _)| *k);
+        let bytes = summary_hint_ram_bytes(&summary);
+        let key = SlabDirKey {
+            scope_key: summary.scope_key,
+            prefix: summary.prefix,
+        };
+        if let Some(old) = self.entries.insert(
+            key,
+            CachedHintEntry {
+                origin_key,
+                summary,
+                ram_bytes: bytes,
+                clock_ref: true,
+            },
+        ) {
+            self.ram_bytes = self.ram_bytes.saturating_sub(old.ram_bytes);
+        }
+        self.ram_bytes = self.ram_bytes.saturating_add(bytes);
+    }
+
+    /// Batch-insert co-located reveal hints produced from 4 KiB radix page reads.
+    ///
+    /// Each `SubtreeSummary` uses its own `scope_key` (`ACCOUNT_SCOPE_KEY` for account
+    /// subtrees, `hashed_address.0` for storage subtrees) and `prefix` for indexing.
+    pub fn insert_hints(&mut self, hints: &[(H256, Vec<SubtreeSummary>)]) {
+        for (origin_key, summaries) in hints {
+            for summary in summaries {
+                self.insert_summary(*origin_key, summary.clone());
+            }
+        }
+    }
+
+    /// Invalidate any cached summaries overlapping `(scope_key, prefix)` (exact match,
+    /// covering ancestors, and covered descendants) after a trie mutation so stale hints
+    /// can never be served on future reveals.
+    pub fn invalidate_overlapping(&mut self, scope_key: &[u8; 32], prefix: PrefixNibbles) {
+        if self.entries.is_empty() {
+            return;
+        }
+        let mut to_remove: Vec<SlabDirKey> = Vec::new();
+        // Remove covering ancestors (strict prefixes of `prefix`).
+        for plen in 0..prefix.len() {
+            let anc = SlabDirKey {
+                scope_key: *scope_key,
+                prefix: prefix.truncate(plen),
+            };
+            if self.entries.contains_key(&anc) {
+                to_remove.push(anc);
+            }
+        }
+        // Remove exact match and all covered descendants under `prefix`.
+        let start = SlabDirKey {
+            scope_key: *scope_key,
+            prefix,
+        };
+        for (k, _) in self
+            .entries
+            .range(start..)
+            .take_while(|(k, _)| k.scope_key == *scope_key && k.prefix.starts_with(&prefix))
+        {
+            to_remove.push(*k);
+        }
+        for k in to_remove {
+            if let Some(old) = self.entries.remove(&k) {
+                self.ram_bytes = self.ram_bytes.saturating_sub(old.ram_bytes);
+            }
+        }
+    }
+
+    /// Invalidate every cached summary belonging to `scope_key` (e.g. on storage wipe).
+    pub fn invalidate_scope(&mut self, scope_key: &[u8; 32]) {
+        self.invalidate_overlapping(scope_key, PrefixNibbles::EMPTY);
+    }
+
+    /// Run a two-pass CLOCK eviction sweep over cached reveal hints until
+    /// `self.ram_bytes <= target_ram_bytes`. Returns the number of evicted hint entries.
+    pub fn evict_clock_to(&mut self, target_ram_bytes: usize) -> u64 {
+        if self.ram_bytes <= target_ram_bytes || self.entries.is_empty() {
+            return 0;
+        }
+        let keys: Vec<SlabDirKey> = self.entries.keys().copied().collect();
+        let n = keys.len();
+        let start = self.clock_cursor % n;
+        let mut visited = start;
+        let mut evicted = 0u64;
+
+        for pass in 0..2u8 {
+            for step in 0..n {
+                if self.ram_bytes <= target_ram_bytes {
+                    break;
+                }
+                let idx = (start + step) % n;
+                visited = (idx + 1) % n;
+                let key = keys[idx];
+                let evict_now = match self.entries.get_mut(&key) {
+                    Some(entry) => {
+                        if entry.clock_ref && pass == 0 {
+                            entry.clock_ref = false;
+                            false
+                        } else {
+                            true
+                        }
+                    }
+                    None => false,
+                };
+                if evict_now && let Some(old) = self.entries.remove(&key) {
+                    self.ram_bytes = self.ram_bytes.saturating_sub(old.ram_bytes);
+                    self.evictions += 1;
+                    evicted += 1;
+                }
+            }
+            if self.ram_bytes <= target_ram_bytes {
+                break;
+            }
+        }
+        self.clock_cursor = if self.entries.is_empty() { 0 } else { visited };
+        evicted
+    }
+
+    /// Resolve a `RevealQuery` against cached hints, cross-checking `backend`'s in-RAM
+    /// directory when assembling descendant summaries so partial hints never lose siblings.
+    fn resolve_query<B: MerkleSlabBackend>(
+        &mut self,
+        query: &RevealQuery,
+        backend: &B,
+    ) -> HintResolution {
+        if self.entries.is_empty() {
+            return HintResolution::Miss;
+        }
+
+        // 1. Exact prefix match.
+        let exact_key = SlabDirKey {
+            scope_key: query.scope_key,
+            prefix: query.prefix,
+        };
+        if let Some(entry) = self.entries.get_mut(&exact_key) {
+            entry.clock_ref = true;
+            self.hits += 1;
+            let leaves = entry
+                .summary
+                .leaves
+                .iter()
+                .copied()
+                .filter(|(k, _)| query.prefix.matches_h256(k))
+                .collect();
+            return HintResolution::Hit(leaves);
+        }
+
+        // 2. Covering ancestor prefix match.
+        let mut plen = query.prefix.len();
+        while plen > 0 {
+            plen -= 1;
+            let anc_key = SlabDirKey {
+                scope_key: query.scope_key,
+                prefix: query.prefix.truncate(plen),
+            };
+            if let Some(entry) = self.entries.get_mut(&anc_key) {
+                entry.clock_ref = true;
+                self.hits += 1;
+                let leaves = entry
+                    .summary
+                    .leaves
+                    .iter()
+                    .copied()
+                    .filter(|(k, _)| query.prefix.matches_h256(k))
+                    .collect();
+                return HintResolution::Hit(leaves);
+            }
+        }
+
+        // 3. Descendant summaries under (scope_key, prefix).
+        let matched_keys: Vec<SlabDirKey> = self
+            .entries
+            .range(exact_key..)
+            .take_while(|(k, _)| {
+                k.scope_key == query.scope_key && k.prefix.starts_with(&query.prefix)
+            })
+            .map(|(k, _)| *k)
+            .collect();
+        if matched_keys.is_empty() {
+            return HintResolution::Miss;
+        }
+
+        let disk_prefixes: Vec<PrefixNibbles> = backend
+            .list_scope_entries(&query.scope_key)
+            .into_iter()
+            .filter_map(|(p, _)| {
+                if p.starts_with(&query.prefix) {
+                    Some(p)
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        if disk_prefixes.is_empty() {
+            // Pure co-located mode (nothing persisted under this prefix in merkle_slab):
+            // cached descendant summaries are authoritative.
+            let mut leaves = Vec::new();
+            for ck in matched_keys {
+                if let Some(entry) = self.entries.get_mut(&ck) {
+                    entry.clock_ref = true;
+                    for &(k, v) in &entry.summary.leaves {
+                        if query.prefix.matches_h256(&k) {
+                            leaves.push((k, v));
+                        }
+                    }
+                }
+            }
+            leaves.sort_by_key(|(k, _)| *k);
+            leaves.dedup_by_key(|(k, _)| *k);
+            self.hits += 1;
+            return HintResolution::Hit(leaves);
+        }
+
+        // Check coverage of every on-disk prefix beneath query.prefix.
+        let mut missing_queries = Vec::new();
+        let mut used_cached: BTreeSet<SlabDirKey> = BTreeSet::new();
+        for dp in disk_prefixes {
+            let mut covered = false;
+            for &ck in &matched_keys {
+                if dp.starts_with(&ck.prefix) {
+                    used_cached.insert(ck);
+                    covered = true;
+                }
+            }
+            if !covered {
+                missing_queries.push(RevealQuery {
+                    scope_key: query.scope_key,
+                    prefix: dp,
+                });
+            }
+        }
+
+        if used_cached.is_empty() {
+            return HintResolution::Miss;
+        }
+
+        let mut cached_leaves = Vec::new();
+        for ck in used_cached {
+            if let Some(entry) = self.entries.get_mut(&ck) {
+                entry.clock_ref = true;
+                for &(k, v) in &entry.summary.leaves {
+                    if query.prefix.matches_h256(&k) {
+                        cached_leaves.push((k, v));
+                    }
+                }
+            }
+        }
+        cached_leaves.sort_by_key(|(k, _)| *k);
+        cached_leaves.dedup_by_key(|(k, _)| *k);
+        self.hits += 1;
+
+        if missing_queries.is_empty() {
+            HintResolution::Hit(cached_leaves)
+        } else {
+            HintResolution::Partial {
+                cached_leaves,
+                missing_queries,
+            }
+        }
+    }
+
+    /// Borrow a scoped `tempodb_r3::RevealProvider` view backed strictly by this RAM cache
+    /// so `ParallelR3` / `R3Shard` can reveal blinded nodes with ZERO disk I/O.
+    pub fn scoped_provider(&mut self, scope_key: [u8; 32]) -> ScopedRevealCacheProvider<'_> {
+        ScopedRevealCacheProvider {
+            scope_key,
+            cache: self,
+        }
+    }
+}
+
+impl CoLocatedRevealProvider for CoLocatedRevealCache {
+    fn lookup_reveal_hint(&mut self, query: &RevealQuery) -> Option<Vec<(H256, LeafVal)>> {
+        if self.entries.is_empty() {
+            return None;
+        }
+
+        let exact_key = SlabDirKey {
+            scope_key: query.scope_key,
+            prefix: query.prefix,
+        };
+        if let Some(entry) = self.entries.get_mut(&exact_key) {
+            entry.clock_ref = true;
+            self.hits += 1;
+            return Some(
+                entry
+                    .summary
+                    .leaves
+                    .iter()
+                    .copied()
+                    .filter(|(k, _)| query.prefix.matches_h256(k))
+                    .collect(),
+            );
+        }
+
+        let mut plen = query.prefix.len();
+        while plen > 0 {
+            plen -= 1;
+            let anc_key = SlabDirKey {
+                scope_key: query.scope_key,
+                prefix: query.prefix.truncate(plen),
+            };
+            if let Some(entry) = self.entries.get_mut(&anc_key) {
+                entry.clock_ref = true;
+                self.hits += 1;
+                return Some(
+                    entry
+                        .summary
+                        .leaves
+                        .iter()
+                        .copied()
+                        .filter(|(k, _)| query.prefix.matches_h256(k))
+                        .collect(),
+                );
+            }
+        }
+
+        let matched_keys: Vec<SlabDirKey> = self
+            .entries
+            .range(exact_key..)
+            .take_while(|(k, _)| {
+                k.scope_key == query.scope_key && k.prefix.starts_with(&query.prefix)
+            })
+            .map(|(k, _)| *k)
+            .collect();
+        if matched_keys.is_empty() {
+            return None;
+        }
+
+        let mut leaves = Vec::new();
+        for ck in matched_keys {
+            if let Some(entry) = self.entries.get_mut(&ck) {
+                entry.clock_ref = true;
+                for &(k, v) in &entry.summary.leaves {
+                    if query.prefix.matches_h256(&k) {
+                        leaves.push((k, v));
+                    }
+                }
+            }
+        }
+        leaves.sort_by_key(|(k, _)| *k);
+        leaves.dedup_by_key(|(k, _)| *k);
+        self.hits += 1;
+        Some(leaves)
+    }
+}
+
+/// Scoped `tempodb_r3::RevealProvider` adapter over `CoLocatedRevealCache` for direct use
+/// with `ParallelR3` / `R3Shard` (zero disk I/O).
+#[derive(Debug)]
+pub struct ScopedRevealCacheProvider<'a> {
+    scope_key: [u8; 32],
+    cache: &'a mut CoLocatedRevealCache,
+}
+
+impl RevealProvider for ScopedRevealCacheProvider<'_> {
+    fn reveal_leaves(&mut self, prefix: &[u8], out: &mut StaticVec<(H256, LeafVal)>) -> Result<()> {
+        out.clear();
+        let pref = PrefixNibbles::from_slice(prefix)?;
+        let query = RevealQuery {
+            scope_key: self.scope_key,
+            prefix: pref,
+        };
+        let leaves = self
+            .cache
+            .lookup_reveal_hint(&query)
+            .ok_or(Error::NotFound)?;
+        for item in leaves {
+            out.push(item)?;
+        }
+        Ok(())
+    }
+}
+
 /// Reveal provider serving `R3Shard::materialize_blinded` directly from already
-/// pre-loaded resident buckets (zero extra disk I/O during `R3Shard::upsert`).
+/// pre-loaded resident buckets or co-located reveal hints (zero extra disk I/O during
+/// `R3Shard::upsert`).
 struct BucketReveal<'a, B: MerkleSlabBackend> {
     scope_key: [u8; 32],
     buckets: &'a [AccountBucket; 256],
+    reveal_cache: &'a mut CoLocatedRevealCache,
     backend: &'a mut B,
 }
 
@@ -429,13 +982,12 @@ impl<B: MerkleSlabBackend> RevealProvider for BucketReveal<'_, B> {
     fn reveal_leaves(&mut self, prefix: &[u8], out: &mut StaticVec<(H256, LeafVal)>) -> Result<()> {
         out.clear();
         let pref = PrefixNibbles::from_slice(prefix)?;
+        let (lo, hi) = prefix_h256_bounds(prefix);
         if prefix.len() >= 2 {
             let idx = ((prefix[0] as usize) << 4) | (prefix[1] as usize);
             if let AccountBucket::Resident { leaves, .. } = &self.buckets[idx] {
-                for (&k, &v) in leaves {
-                    if pref.matches_h256(&k) {
-                        out.push((k, v))?;
-                    }
+                for (&k, &v) in leaves.range(lo..=hi) {
+                    out.push((k, v))?;
                 }
                 return Ok(());
             }
@@ -451,21 +1003,27 @@ impl<B: MerkleSlabBackend> RevealProvider for BucketReveal<'_, B> {
             if all_resident {
                 for n1 in 0..16 {
                     if let AccountBucket::Resident { leaves, .. } = &self.buckets[(n0 << 4) | n1] {
-                        for (&k, &v) in leaves {
-                            if pref.matches_h256(&k) {
-                                out.push((k, v))?;
-                            }
+                        for (&k, &v) in leaves.range(lo..=hi) {
+                            out.push((k, v))?;
                         }
                     }
                 }
                 return Ok(());
             }
         }
-        // Fallback safety net if a prefix was not pre-loaded by reveal_batch.
-        let res = self.backend.read_batch(&[RevealQuery {
+        // Check co-located reveal cache before touching merkle_slab disk backend.
+        let query = RevealQuery {
             scope_key: self.scope_key,
             prefix: pref,
-        }])?;
+        };
+        if let HintResolution::Hit(items) = self.reveal_cache.resolve_query(&query, self.backend) {
+            for item in items {
+                out.push(item)?;
+            }
+            return Ok(());
+        }
+        // Fallback safety net if a prefix was not pre-loaded by reveal_batch or hints.
+        let res = self.backend.read_batch(&[query])?;
         if let Some(items) = res.into_iter().next() {
             for item in items {
                 out.push(item)?;
@@ -475,9 +1033,64 @@ impl<B: MerkleSlabBackend> RevealProvider for BucketReveal<'_, B> {
     }
 }
 
+/// Lock-free per-shard reveal provider reading strictly from one resident `StorageBucket`
+/// in O(log N + K) so all 16 storage shards can upsert + hash in parallel on `WorkerPool`.
+struct SingleSlotBucketReveal<'a>(&'a StorageBucket);
+
+impl RevealProvider for SingleSlotBucketReveal<'_> {
+    fn reveal_leaves(&mut self, prefix: &[u8], out: &mut StaticVec<(H256, LeafVal)>) -> Result<()> {
+        out.clear();
+        if let StorageBucket::Resident { leaves, .. } = self.0 {
+            let (lo, hi) = prefix_h256_bounds(prefix);
+            for (&k, &sv) in leaves.range(lo..=hi) {
+                out.push((k, sv.to_leaf_val()))?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Lock-free per-shard reveal provider reading strictly from one account shard's 16
+/// two-nibble buckets in O(log N + K) for 16-shard parallel account upsert + hash.
+struct SingleAccountShardReveal<'a>(&'a [AccountBucket]);
+
+impl RevealProvider for SingleAccountShardReveal<'_> {
+    fn reveal_leaves(&mut self, prefix: &[u8], out: &mut StaticVec<(H256, LeafVal)>) -> Result<()> {
+        out.clear();
+        let (lo, hi) = prefix_h256_bounds(prefix);
+        if prefix.len() >= 2 {
+            let n1 = (prefix[1] & 0x0f) as usize;
+            match &self.0[n1] {
+                AccountBucket::Resident { leaves, .. } => {
+                    for (&k, &v) in leaves.range(lo..=hi) {
+                        out.push((k, v))?;
+                    }
+                    Ok(())
+                }
+                AccountBucket::Empty => Ok(()),
+                AccountBucket::Blinded { .. } => Err(Error::NotFound),
+            }
+        } else {
+            for b in self.0 {
+                match b {
+                    AccountBucket::Resident { leaves, .. } => {
+                        for (&k, &v) in leaves.range(lo..=hi) {
+                            out.push((k, v))?;
+                        }
+                    }
+                    AccountBucket::Empty => {}
+                    AccountBucket::Blinded { .. } => return Err(Error::NotFound),
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
 struct StorageBucketReveal<'a, B: MerkleSlabBackend> {
     scope_key: [u8; 32],
     buckets: &'a [StorageBucket; 16],
+    reveal_cache: &'a mut CoLocatedRevealCache,
     backend: &'a mut B,
 }
 
@@ -488,18 +1101,24 @@ impl<B: MerkleSlabBackend> RevealProvider for StorageBucketReveal<'_, B> {
         if !prefix.is_empty() {
             let n0 = prefix[0] as usize;
             if let StorageBucket::Resident { leaves, .. } = &self.buckets[n0] {
-                for (&k, &v) in leaves {
-                    if pref.matches_h256(&k) {
-                        out.push((k, v))?;
-                    }
+                let (lo, hi) = prefix_h256_bounds(prefix);
+                for (&k, &sv) in leaves.range(lo..=hi) {
+                    out.push((k, sv.to_leaf_val()))?;
                 }
                 return Ok(());
             }
         }
-        let res = self.backend.read_batch(&[RevealQuery {
+        let query = RevealQuery {
             scope_key: self.scope_key,
             prefix: pref,
-        }])?;
+        };
+        if let HintResolution::Hit(items) = self.reveal_cache.resolve_query(&query, self.backend) {
+            for item in items {
+                out.push(item)?;
+            }
+            return Ok(());
+        }
+        let res = self.backend.read_batch(&[query])?;
         if let Some(items) = res.into_iter().next() {
             for item in items {
                 out.push(item)?;
@@ -515,16 +1134,20 @@ impl<B: MerkleSlabBackend> RevealProvider for StorageBucketReveal<'_, B> {
 
 #[derive(Debug, Default)]
 struct CoalescedDelta {
-    destroyed: BTreeSet<H256>,
+    destroyed: HashSet<H256>,
     /// Hashed address -> Option<Account> (last write wins).
-    accounts: BTreeMap<H256, Option<Account>>,
-    /// Hashed address -> (Hashed slot -> LeafVal; EMPTY means delete).
-    storage: BTreeMap<H256, BTreeMap<H256, LeafVal>>,
+    accounts: HashMap<H256, Option<Account>>,
+    /// Hashed address -> (Hashed slot -> compact 35-byte SlotVal; EMPTY means delete).
+    storage: HashMap<H256, HashMap<H256, SlotVal>>,
 }
 
 impl CoalescedDelta {
     fn from_state_delta(delta: &StateDelta) -> Result<Self> {
-        let mut out = Self::default();
+        let mut out = Self {
+            destroyed: HashSet::with_capacity(delta.destroyed_accounts.len()),
+            accounts: HashMap::with_capacity(delta.accounts.len()),
+            storage: HashMap::new(),
+        };
         for addr in &delta.destroyed_accounts {
             let h = keccak256(addr.as_bytes());
             out.destroyed.insert(h);
@@ -533,17 +1156,26 @@ impl CoalescedDelta {
             let h = keccak256(addr.as_bytes());
             out.accounts.insert(h, *acc_opt);
         }
-        for (addr, slot, val) in &delta.storage {
-            let ha = keccak256(addr.as_bytes());
-            let hs = keccak256(slot.as_be_bytes());
-            let lv = encode_slot_rlp(val)?;
-            out.storage.entry(ha).or_default().insert(hs, lv);
+        if !delta.storage.is_empty() {
+            let mut addr_hash_cache: HashMap<Address, H256> = HashMap::new();
+            for (addr, slot, val) in &delta.storage {
+                let ha = *addr_hash_cache
+                    .entry(*addr)
+                    .or_insert_with(|| keccak256(addr.as_bytes()));
+                let hs = keccak256(slot.as_be_bytes());
+                let sv = SlotVal::encode_u256(val);
+                out.storage.entry(ha).or_default().insert(hs, sv);
+            }
         }
         Ok(out)
     }
 
     fn from_hashed_delta(delta: &HashedStateDelta) -> Result<Self> {
-        let mut out = Self::default();
+        let mut out = Self {
+            destroyed: HashSet::with_capacity(delta.destroyed_accounts.len()),
+            accounts: HashMap::with_capacity(delta.accounts.len()),
+            storage: HashMap::new(),
+        };
         for &h in &delta.destroyed_accounts {
             out.destroyed.insert(h);
         }
@@ -551,24 +1183,32 @@ impl CoalescedDelta {
             out.accounts.insert(h, acc_opt);
         }
         for &(ha, hs, val) in &delta.storage {
-            let lv = encode_slot_rlp(&val)?;
-            out.storage.entry(ha).or_default().insert(hs, lv);
+            let sv = SlotVal::encode_u256(&val);
+            out.storage.entry(ha).or_default().insert(hs, sv);
         }
         Ok(out)
     }
 
-    fn all_touched_accounts(&self) -> BTreeSet<H256> {
-        let mut set = BTreeSet::new();
+    fn all_touched_accounts(&self) -> Vec<H256> {
+        let cap = self.destroyed.len() + self.accounts.len() + self.storage.len();
+        let mut seen = HashSet::with_capacity(cap);
+        let mut out = Vec::with_capacity(cap);
         for &h in &self.destroyed {
-            set.insert(h);
+            if seen.insert(h) {
+                out.push(h);
+            }
         }
         for &h in self.accounts.keys() {
-            set.insert(h);
+            if seen.insert(h) {
+                out.push(h);
+            }
         }
         for &h in self.storage.keys() {
-            set.insert(h);
+            if seen.insert(h) {
+                out.push(h);
+            }
         }
-        set
+        out
     }
 }
 
@@ -582,6 +1222,7 @@ impl CoalescedDelta {
 pub struct EvmdbTrie<B: MerkleSlabBackend> {
     config: EvmdbTrieConfig,
     backend: B,
+    reveal_cache: CoLocatedRevealCache,
     pool: WorkerPool,
     /// 16 top-level account trie shards (`R3Shard`), individually evictable to 32-byte stubs.
     account_shards: [AccountShardSlot; 16],
@@ -646,11 +1287,12 @@ impl<B: MerkleSlabBackend> EvmdbTrie<B> {
         Ok(Self {
             config: cfg,
             backend,
+            reveal_cache: CoLocatedRevealCache::new(),
             pool: WorkerPool::new(worker_threads),
             account_shards,
             account_buckets,
             storage_tries: HashMap::new(),
-            storage_r3_scratch: ParallelR3::new(nodes_per_shard.max(256)),
+            storage_r3_scratch: ParallelR3::new_auto_grow(64),
             pending_account_tombstones: BTreeSet::new(),
             pending_storage_tombstones: BTreeSet::new(),
             cached_state_root: EMPTY_ROOT_HASH,
@@ -748,18 +1390,47 @@ impl<B: MerkleSlabBackend> EvmdbTrie<B> {
         &mut self.backend
     }
 
+    /// Pre-populate co-located `SubtreeSummary` reveal hints read alongside leaf state
+    /// from 4 KiB radix pages so subsequent reveals consume them from RAM with ZERO
+    /// additional disk reads to `MerkleSlabBackend`.
+    ///
+    /// Each `SubtreeSummary` is indexed by its own `scope_key` (`ACCOUNT_SCOPE_KEY` for
+    /// account subtrees, `hashed_address.0` for storage subtrees) and `prefix`.
+    /// Cached hints are accounted in `resident_ram_bytes()` and participate cleanly in
+    /// bounded-RAM CLOCK eviction (`max_ram_bytes`) and mutation invalidation.
+    pub fn prepopulate_reveal_hints(&mut self, hints: &[(H256, Vec<SubtreeSummary>)]) {
+        self.reveal_cache.insert_hints(hints);
+    }
+
+    /// Clear all cached co-located reveal hints from RAM.
+    pub fn clear_reveal_hints(&mut self) {
+        self.reveal_cache.clear();
+    }
+
+    /// Inspect the co-located reveal hint cache.
+    #[inline]
+    pub fn reveal_cache(&self) -> &CoLocatedRevealCache {
+        &self.reveal_cache
+    }
+
+    /// Mutably access the co-located reveal hint cache.
+    #[inline]
+    pub fn reveal_cache_mut(&mut self) -> &mut CoLocatedRevealCache {
+        &mut self.reveal_cache
+    }
+
     #[inline]
     pub fn cached_state_root(&self) -> H256 {
         self.cached_state_root
     }
 
-    /// Current logical resident RAM bytes across account trie and resident storage tries.
+    /// Current logical resident RAM bytes across account trie, resident storage tries,
+    /// and pre-populated co-located reveal hints.
     pub fn resident_ram_bytes(&self) -> usize {
-        let mut bytes = 0usize;
+        let mut bytes = self.reveal_cache.ram_bytes();
         for slot in &self.account_shards {
             if let AccountShardSlot::Live(sh) = slot {
-                bytes +=
-                    LIVE_SHARD_BASE_RAM_BYTES + (sh.live_nodes() as usize) * TRIE_NODE_RAM_BYTES;
+                bytes += LIVE_SHARD_BASE_RAM_BYTES + sh.live_ram_bytes();
             }
         }
         for b in self.account_buckets.iter() {
@@ -831,6 +1502,10 @@ impl<B: MerkleSlabBackend> EvmdbTrie<B> {
             account_shards_evicted: self.account_shards_evicted,
             cold_reveal_batches: self.cold_reveal_batches,
             cold_reveal_queries: self.cold_reveal_queries,
+            reveal_cache_ram_bytes: self.reveal_cache.ram_bytes(),
+            reveal_cache_entries: self.reveal_cache.len(),
+            reveal_cache_hits: self.reveal_cache.hits(),
+            reveal_cache_evictions: self.reveal_cache.evictions(),
             r3_stats,
             slab_stats: self.backend.stats(),
         }
@@ -840,14 +1515,16 @@ impl<B: MerkleSlabBackend> EvmdbTrie<B> {
     /// storages and load them in ONE batched O_DIRECT read via `MerkleSlabBackend::read_batch`.
     pub fn reveal_batch(&mut self, delta: &StateDelta) -> Result<usize> {
         let coalesced = CoalescedDelta::from_state_delta(delta)?;
-        self.reveal_batch_coalesced(&coalesced, false)
+        let touched = coalesced.all_touched_accounts();
+        self.reveal_batch_coalesced(&coalesced, &touched, false)
     }
 
     /// Collect all missing blinded paths touched by a pre-hashed `HashedStateDelta`
     /// and load them in ONE batched O_DIRECT read.
     pub fn reveal_hashed_batch(&mut self, delta: &HashedStateDelta) -> Result<usize> {
         let coalesced = CoalescedDelta::from_hashed_delta(delta)?;
-        self.reveal_batch_coalesced(&coalesced, false)
+        let touched = coalesced.all_touched_accounts();
+        self.reveal_batch_coalesced(&coalesced, &touched, false)
     }
 
     /// Internal batched reveal supporting optional undo capture (which also reveals
@@ -855,9 +1532,9 @@ impl<B: MerkleSlabBackend> EvmdbTrie<B> {
     fn reveal_batch_coalesced(
         &mut self,
         coalesced: &CoalescedDelta,
+        touched_accounts: &[H256],
         need_undo: bool,
     ) -> Result<usize> {
-        let touched_accounts = coalesced.all_touched_accounts();
         if touched_accounts.is_empty() {
             return Ok(0);
         }
@@ -868,7 +1545,7 @@ impl<B: MerkleSlabBackend> EvmdbTrie<B> {
         let mut blinded_storages_to_reveal: BTreeSet<H256> = BTreeSet::new();
         let mut large_storage_buckets_to_reveal: BTreeSet<(H256, u8)> = BTreeSet::new();
 
-        for &ha in &touched_accounts {
+        for &ha in touched_accounts {
             let n0 = ha.nibble(0);
             let n1 = ha.nibble(1);
             let bidx = (n0 << 4) | n1;
@@ -1024,10 +1701,9 @@ impl<B: MerkleSlabBackend> EvmdbTrie<B> {
             return Ok(0);
         }
 
-        // ONE batched O_DIRECT read across all accounts + storages!
-        let revealed = self.backend.read_batch(&queries)?;
-        self.cold_reveal_batches += 1;
-        self.cold_reveal_queries += queries.len() as u64;
+        // Consume co-located reveal hints from RAM first; only remaining misses hit merkle_slab
+        // in ONE batched O_DIRECT read across accounts + storages!
+        let revealed = self.read_batch_with_hints(&queries, true)?;
 
         let epoch = self.current_epoch;
         for (tag, leaves) in tags.into_iter().zip(revealed) {
@@ -1060,7 +1736,7 @@ impl<B: MerkleSlabBackend> EvmdbTrie<B> {
                     {
                         let mut map = BTreeMap::new();
                         for (k, v) in leaves {
-                            map.insert(k, v);
+                            map.insert(k, SlotVal::from_leaf_val(&v)?);
                         }
                         buckets[sn0 as usize] = if map.is_empty() {
                             StorageBucket::Empty
@@ -1079,6 +1755,64 @@ impl<B: MerkleSlabBackend> EvmdbTrie<B> {
         Ok(queries.len())
     }
 
+    /// Resolve `queries` from pre-populated co-located reveal hints in RAM first,
+    /// falling back to ONE batched `backend.read_batch` call strictly for cache misses.
+    fn read_batch_with_hints(
+        &mut self,
+        queries: &[RevealQuery],
+        count_cold_stats: bool,
+    ) -> Result<Vec<Vec<(H256, LeafVal)>>> {
+        if queries.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut results: Vec<Vec<(H256, LeafVal)>> = vec![Vec::new(); queries.len()];
+        let mut disk_queries: Vec<RevealQuery> = Vec::new();
+        let mut disk_targets: Vec<usize> = Vec::new();
+
+        for (i, q) in queries.iter().enumerate() {
+            match self.reveal_cache.resolve_query(q, &self.backend) {
+                HintResolution::Hit(leaves) => {
+                    results[i] = leaves;
+                }
+                HintResolution::Partial {
+                    cached_leaves,
+                    missing_queries,
+                } => {
+                    results[i] = cached_leaves;
+                    for mq in missing_queries {
+                        disk_queries.push(mq);
+                        disk_targets.push(i);
+                    }
+                }
+                HintResolution::Miss => {
+                    disk_queries.push(*q);
+                    disk_targets.push(i);
+                }
+            }
+        }
+
+        if !disk_queries.is_empty() {
+            let disk_results = self.backend.read_batch(&disk_queries)?;
+            if count_cold_stats {
+                self.cold_reveal_batches += 1;
+                self.cold_reveal_queries += disk_queries.len() as u64;
+            }
+            for (target_idx, leaves) in disk_targets.into_iter().zip(disk_results) {
+                let dst = &mut results[target_idx];
+                if dst.is_empty() {
+                    *dst = leaves;
+                } else {
+                    dst.extend(leaves);
+                    dst.sort_by_key(|(k, _)| *k);
+                    dst.dedup_by_key(|(k, _)| *k);
+                }
+            }
+        }
+
+        Ok(results)
+    }
+
     fn hydrate_cold_account_shard(
         &mut self,
         n0: u8,
@@ -1090,8 +1824,8 @@ impl<B: MerkleSlabBackend> EvmdbTrie<B> {
             _ => return Ok(()),
         };
 
-        let cap = self.config.nodes_per_shard.max(leaves.len() * 3 + 64);
-        let mut shard = R3Shard::new(n0, cap);
+        let init_cap = (leaves.len() / 2 + 64).clamp(256, 8192);
+        let mut shard = R3Shard::new_auto_grow(n0, init_cap);
         let mut noop = NoopReveal;
 
         // Partition revealed leaves into the 16 two-nibble buckets of shard n0.
@@ -1140,16 +1874,94 @@ impl<B: MerkleSlabBackend> EvmdbTrie<B> {
         };
 
         if leaves.len() >= self.config.large_storage_threshold {
-            let cap = self.config.nodes_per_shard.max((leaves.len() / 4) + 64);
-            let mut r3 = ParallelR3::new(cap);
-            let mut noop = NoopReveal;
-            let mut buckets: [StorageBucket; 16] = core::array::from_fn(|_| StorageBucket::Empty);
-            let mut maps: [BTreeMap<H256, LeafVal>; 16] = core::array::from_fn(|_| BTreeMap::new());
-            for (k, v) in leaves {
-                r3.upsert(&k, v, epoch, &mut noop)?;
-                maps[k.nibble(0) as usize].insert(k, v);
+            // Do NOT preallocate `leaves.len() / 4 + 64` per shard: StaticSlab auto-grows
+            // smoothly per shard only as needed so cold blinded subtries use tiny RAM!
+            let init_cap = (leaves.len() / 32).clamp(256, 8192);
+            let mut r3 = ParallelR3::new_auto_grow(init_cap);
+
+            let mut shard_leaves: [Vec<(H256, LeafVal)>; 16] = core::array::from_fn(|_| Vec::new());
+            let per_shard_est = leaves.len() / 16 + 16;
+            for b in &mut shard_leaves {
+                b.reserve(per_shard_est);
             }
-            let got = r3.compute_root_with_pool(&self.pool)?;
+            for (k, v) in leaves {
+                shard_leaves[k.nibble(0) as usize].push((k, v));
+            }
+
+            let mut maps: [BTreeMap<H256, SlotVal>; 16] = core::array::from_fn(|_| BTreeMap::new());
+            let worker_count = self.pool.num_threads().clamp(1, 16);
+            if worker_count > 1 {
+                struct SyncPtr<T>(*mut T);
+                // SAFETY: WorkerPool assigns strictly disjoint shard indices 0..16.
+                unsafe impl<T: Send> Sync for SyncPtr<T> {}
+                impl<T> SyncPtr<T> {
+                    #[inline]
+                    fn ptr(&self) -> *mut T {
+                        self.0
+                    }
+                }
+
+                let mut results: [Result<()>; 16] = core::array::from_fn(|_| Ok(()));
+                let shards_ptr = SyncPtr(r3.shards_mut().as_mut_ptr());
+                let maps_ptr = SyncPtr(maps.as_mut_ptr());
+                let res_ptr = SyncPtr(results.as_mut_ptr());
+
+                self.pool.execute_n(worker_count, |w, nw| {
+                    let chunk = 16usize.div_ceil(nw);
+                    let base = w * chunk;
+                    let end = (base + chunk).min(16);
+                    let mut noop = NoopReveal;
+                    for (s, batch) in shard_leaves.iter().enumerate().take(end).skip(base) {
+                        if batch.is_empty() {
+                            continue;
+                        }
+                        // SAFETY: Index `s` is unique to worker `w` and < 16.
+                        let shard = unsafe { &mut *shards_ptr.ptr().add(s) };
+                        // SAFETY: Index `s` is unique to worker `w` and < 16.
+                        let map = unsafe { &mut *maps_ptr.ptr().add(s) };
+                        // SAFETY: Index `s` is unique to worker `w` and < 16.
+                        let res = unsafe { &mut *res_ptr.ptr().add(s) };
+                        for &(k, v) in batch {
+                            if let Err(e) = shard.upsert(&k, v, 1, epoch, &mut noop) {
+                                *res = Err(e);
+                                break;
+                            }
+                            match SlotVal::from_leaf_val(&v) {
+                                Ok(sv) => {
+                                    map.insert(k, sv);
+                                }
+                                Err(e) => {
+                                    *res = Err(e);
+                                    break;
+                                }
+                            }
+                        }
+                        if res.is_ok()
+                            && let Err(e) = shard.compute_root()
+                        {
+                            *res = Err(e);
+                        }
+                    }
+                });
+                for r in results {
+                    r?;
+                }
+            } else {
+                let mut noop = NoopReveal;
+                for (s, batch) in shard_leaves.iter().enumerate() {
+                    if batch.is_empty() {
+                        continue;
+                    }
+                    let shard = &mut r3.shards_mut()[s];
+                    for &(k, v) in batch {
+                        shard.upsert(&k, v, 1, epoch, &mut noop)?;
+                        maps[s].insert(k, SlotVal::from_leaf_val(&v)?);
+                    }
+                    let _ = shard.compute_root()?;
+                }
+            }
+
+            let got = r3.finalize_root_after_shards()?;
             if got != expected_root {
                 return Err(Error::RootMismatch {
                     expected: expected_root.0,
@@ -1160,6 +1972,7 @@ impl<B: MerkleSlabBackend> EvmdbTrie<B> {
                 .backend
                 .lookup_dir(&ha.0, PrefixNibbles::EMPTY)
                 .is_some();
+            let mut buckets: [StorageBucket; 16] = core::array::from_fn(|_| StorageBucket::Empty);
             for (i, map) in maps.into_iter().enumerate() {
                 if !map.is_empty() {
                     buckets[i] = StorageBucket::Resident {
@@ -1183,7 +1996,7 @@ impl<B: MerkleSlabBackend> EvmdbTrie<B> {
         } else {
             let mut map = BTreeMap::new();
             for (k, v) in leaves {
-                map.insert(k, v);
+                map.insert(k, SlotVal::from_leaf_val(&v)?);
             }
             let got = self.hash_small_storage_leaves(&map, epoch)?;
             if got != expected_root {
@@ -1209,7 +2022,7 @@ impl<B: MerkleSlabBackend> EvmdbTrie<B> {
 
     fn hash_small_storage_leaves(
         &mut self,
-        leaves: &BTreeMap<H256, LeafVal>,
+        leaves: &BTreeMap<H256, SlotVal>,
         epoch: Epoch,
     ) -> Result<H256> {
         if leaves.is_empty() {
@@ -1217,22 +2030,9 @@ impl<B: MerkleSlabBackend> EvmdbTrie<B> {
         }
         self.storage_r3_scratch.clear();
         let mut noop = NoopReveal;
-        for (&k, &v) in leaves {
-            if let Err(e) = self.storage_r3_scratch.upsert(&k, v, epoch, &mut noop) {
-                if is_slab_full(&e) {
-                    let new_cap = (leaves.len() * 2).max(512);
-                    add_r3_stats(
-                        &mut self.cumulative_r3_stats,
-                        self.storage_r3_scratch.total_stats(),
-                    );
-                    self.storage_r3_scratch = ParallelR3::new(new_cap);
-                    for (&rk, &rv) in leaves {
-                        self.storage_r3_scratch.upsert(&rk, rv, epoch, &mut noop)?;
-                    }
-                    break;
-                }
-                return Err(e);
-            }
+        for (&k, &sv) in leaves {
+            self.storage_r3_scratch
+                .upsert(&k, sv.to_leaf_val(), epoch, &mut noop)?;
         }
         self.storage_r3_scratch.compute_root_with_pool(&self.pool)
     }
@@ -1331,21 +2131,24 @@ impl<B: MerkleSlabBackend> EvmdbTrie<B> {
         self.current_epoch = self.current_epoch.max(block_num) + 1;
         let epoch = self.current_epoch;
 
+        let touched_accounts = coalesced.all_touched_accounts();
+
         // Phase 1: ONE batched O_DIRECT cold reveal for every blinded account + storage path!
-        let _ = self.reveal_batch_coalesced(coalesced, capture_undo)?;
+        let _ = self.reveal_batch_coalesced(coalesced, &touched_accounts, capture_undo)?;
 
         let mut undo = UndoDelta::default();
 
         // Phase 2: Capture prior account leaves if undo requested.
-        let touched_accounts = coalesced.all_touched_accounts();
         if capture_undo {
+            undo.prior_accounts.reserve(touched_accounts.len());
             for &ha in &touched_accounts {
                 let prior = self.lookup_resident_account_leaf(&ha);
                 undo.prior_accounts.push((ha, prior));
             }
         }
 
-        // Phase 3: Apply selfdestructs (wipe storage trie + delete account leaf).
+        // Phase 3: Wipe storage tries of selfdestructed accounts BEFORE Phase 4 so same-block
+        // recreate works cleanly. Account leaf deletions are batched into Phase 5+6 below.
         for &ha in &coalesced.destroyed {
             if capture_undo {
                 let old_slots = self.snapshot_resident_storage(&ha);
@@ -1358,11 +2161,11 @@ impl<B: MerkleSlabBackend> EvmdbTrie<B> {
                 undo.wiped_storages.push(ha);
             }
             self.wipe_storage_trie(ha);
-            self.upsert_account_leaf(ha, LeafVal::EMPTY, epoch)?;
         }
 
         // Phase 4: Apply storage slot mutations and recompute affected storage roots.
-        let mut updated_storage_roots: BTreeMap<H256, H256> = BTreeMap::new();
+        let mut updated_storage_roots: HashMap<H256, H256> =
+            HashMap::with_capacity(coalesced.storage.len());
         for (&ha, slot_map) in &coalesced.storage {
             if capture_undo && !coalesced.destroyed.contains(&ha) {
                 let mut prior_slots = Vec::with_capacity(slot_map.len());
@@ -1376,20 +2179,22 @@ impl<B: MerkleSlabBackend> EvmdbTrie<B> {
             updated_storage_roots.insert(ha, new_sr);
         }
 
-        // Phase 5: Apply explicit account mutations + propagate updated storage roots.
+        // Phase 5+6: Collect final per-shard account mutations, then run 16-shard parallel
+        // upsert + bucket update + AVX-512F Keccak-256 compute_root in ONE WorkerPool pass!
+        let mut acct_updates: [Vec<(H256, LeafVal)>; 16] = core::array::from_fn(|_| Vec::new());
+        let mut total_acct_updates = 0usize;
         for &ha in &touched_accounts {
-            if let Some(acc_opt) = coalesced.accounts.get(&ha) {
+            let maybe_lv = if let Some(acc_opt) = coalesced.accounts.get(&ha) {
                 match acc_opt {
                     Some(acc) => {
                         let mut full = *acc;
                         full.storage_root = self.current_storage_root_cached(&ha);
-                        let lv = encode_account_rlp(&full)?;
-                        self.upsert_account_leaf(ha, lv, epoch)?;
+                        Some(encode_account_rlp(&full)?)
                     }
-                    None => {
-                        self.upsert_account_leaf(ha, LeafVal::EMPTY, epoch)?;
-                    }
+                    None => Some(LeafVal::EMPTY),
                 }
+            } else if coalesced.destroyed.contains(&ha) {
+                Some(LeafVal::EMPTY)
             } else if let Some(&new_sr) = updated_storage_roots.get(&ha) {
                 // Storage changed without an explicit account entry in delta:
                 // preserve existing nonce/balance/code_hash if account exists.
@@ -1397,16 +2202,27 @@ impl<B: MerkleSlabBackend> EvmdbTrie<B> {
                     let mut acc = decode_account_rlp(existing_lv.as_slice())?;
                     if acc.storage_root != new_sr {
                         acc.storage_root = new_sr;
-                        let lv = encode_account_rlp(&acc)?;
-                        self.upsert_account_leaf(ha, lv, epoch)?;
+                        Some(encode_account_rlp(&acc)?)
+                    } else {
+                        None
                     }
+                } else {
+                    None
                 }
+            } else {
+                None
+            };
+            if let Some(lv) = maybe_lv {
+                acct_updates[ha.nibble(0) as usize].push((ha, lv));
+                total_acct_updates += 1;
             }
         }
 
-        // Phase 6: Compute exact 16-shard Ethereum MPT state root via WorkerPool + AVX-512F Keccak-256.
-        self.state_root_dirty = true;
-        let root = self.state_root()?;
+        let root = if total_acct_updates == 0 {
+            self.state_root()?
+        } else {
+            self.apply_account_updates_and_compute_root(&acct_updates, epoch)?
+        };
 
         // Phase 7: Strictly enforce max_ram_bytes via CLOCK eviction to MerkleSlabBackend.
         if enforce_budget && self.resident_ram_bytes() > self.config.max_ram_bytes {
@@ -1414,6 +2230,340 @@ impl<B: MerkleSlabBackend> EvmdbTrie<B> {
         }
 
         Ok((root, undo))
+    }
+
+    /// Apply pre-sharded account leaf updates across all 16 shards and compute the exact
+    /// Ethereum MPT `state_root` in ONE fused `WorkerPool` dispatch.
+    fn apply_account_updates_and_compute_root(
+        &mut self,
+        acct_updates: &[Vec<(H256, LeafVal)>; 16],
+        epoch: Epoch,
+    ) -> Result<H256> {
+        // Check if every touched shard is ready for lock-free parallel execution (no ColdBlinded
+        // shards and no Blinded buckets in any shard receiving updates).
+        let mut can_parallel = true;
+        let mut active_update_shards = 0usize;
+        let mut touched_buckets = [false; 256];
+
+        for (s, batch) in acct_updates.iter().enumerate() {
+            if batch.is_empty() {
+                continue;
+            }
+            active_update_shards += 1;
+            let has_non_empty = batch.iter().any(|(_, v)| !v.is_empty());
+            match &self.account_shards[s] {
+                AccountShardSlot::ColdBlinded { .. } => {
+                    can_parallel = false;
+                    break;
+                }
+                AccountShardSlot::Empty => {
+                    if has_non_empty {
+                        let init_cap = self.config.nodes_per_shard.clamp(64, 4096);
+                        self.account_shards[s] = AccountShardSlot::Live(Box::new(
+                            R3Shard::new_auto_grow(s as u8, init_cap),
+                        ));
+                    }
+                }
+                AccountShardSlot::Live(_) => {}
+            }
+            let base = s << 4;
+            for &(ha, val) in batch {
+                let n1 = ha.nibble(1) as usize;
+                let bidx = base + n1;
+                touched_buckets[bidx] = true;
+                if matches!(self.account_buckets[bidx], AccountBucket::Blinded { .. }) {
+                    can_parallel = false;
+                    break;
+                }
+                if !val.is_empty() {
+                    self.pending_account_tombstones.remove(&(bidx as u8));
+                }
+            }
+            if !can_parallel {
+                break;
+            }
+        }
+
+        if !can_parallel {
+            // Safety fallback: apply via sequential path with full BucketReveal backend fallback.
+            for batch in acct_updates {
+                for &(ha, val) in batch {
+                    self.upsert_account_leaf(ha, val, epoch)?;
+                }
+            }
+            self.state_root_dirty = true;
+            return self.state_root();
+        }
+
+        // Invalidate co-located reveal hints ONCE per touched 2-nibble bucket.
+        if !self.reveal_cache.is_empty() {
+            for (bidx, &touched) in touched_buckets.iter().enumerate() {
+                if touched {
+                    self.reveal_cache.invalidate_overlapping(
+                        &ACCOUNT_SCOPE_KEY,
+                        PrefixNibbles::from_two_nibbles((bidx >> 4) as u8, (bidx & 0x0f) as u8),
+                    );
+                }
+            }
+        }
+
+        let worker_count = self.pool.num_threads().clamp(1, 16);
+        let mut results: [Result<Option<H256>>; 16] = core::array::from_fn(|_| Ok(None));
+        let mut emptied_buckets: [u16; 16] = [0u16; 16];
+        let mut fallback_needed = [false; 16];
+
+        if worker_count > 1 && active_update_shards >= 2 {
+            struct SyncPtr<T>(*mut T);
+            // SAFETY: WorkerPool assigns strictly disjoint shard indices 0..16.
+            unsafe impl<T: Send> Sync for SyncPtr<T> {}
+            impl<T> SyncPtr<T> {
+                #[inline]
+                fn ptr(&self) -> *mut T {
+                    self.0
+                }
+            }
+
+            let shards_ptr = SyncPtr(self.account_shards.as_mut_ptr());
+            let buckets_ptr = SyncPtr(self.account_buckets.as_mut_ptr());
+            let res_ptr = SyncPtr(results.as_mut_ptr());
+            let emp_ptr = SyncPtr(emptied_buckets.as_mut_ptr());
+            let fb_ptr = SyncPtr(fallback_needed.as_mut_ptr());
+
+            self.pool.execute_n(worker_count, |w, nw| {
+                let chunk = 16usize.div_ceil(nw);
+                let base = w * chunk;
+                let end = (base + chunk).min(16);
+                for (s, batch) in acct_updates.iter().enumerate().take(end).skip(base) {
+                    // SAFETY: Index `s` is uniquely assigned to worker `w` and < 16.
+                    let slot = unsafe { &mut *shards_ptr.ptr().add(s) };
+                    // SAFETY: Disjoint 16-bucket slice `[s*16 .. s*16+16]` belongs solely to shard `s`.
+                    let shard_buckets =
+                        unsafe { core::slice::from_raw_parts_mut(buckets_ptr.ptr().add(s << 4), 16) };
+                    // SAFETY: Index `s` is uniquely assigned to worker `w` and < 16.
+                    let out = unsafe { &mut *res_ptr.ptr().add(s) };
+                    // SAFETY: Index `s` is uniquely assigned to worker `w` and < 16.
+                    let emp = unsafe { &mut *emp_ptr.ptr().add(s) };
+                    // SAFETY: Index `s` is uniquely assigned to worker `w` and < 16.
+                    let fb = unsafe { &mut *fb_ptr.ptr().add(s) };
+
+                    if !batch.is_empty()
+                        && let AccountShardSlot::Live(sh) = slot
+                    {
+                            let mut err: Option<Error> = None;
+                            for &(ha, val) in batch {
+                                let n1 = ha.nibble(1) as usize;
+                                let ures = {
+                                    let mut prov = SingleAccountShardReveal(shard_buckets);
+                                    sh.upsert(&ha, val, 1, epoch, &mut prov)
+                                };
+                                match ures {
+                                    Ok(()) => {}
+                                    Err(Error::NotFound) => {
+                                        *fb = true;
+                                        break;
+                                    }
+                                    Err(e) => {
+                                        err = Some(e);
+                                        break;
+                                    }
+                                }
+                                match &mut shard_buckets[n1] {
+                                    AccountBucket::Resident {
+                                        leaves,
+                                        dirty_for_slab,
+                                        clock_ref,
+                                        last_epoch,
+                                    } => {
+                                        if val.is_empty() {
+                                            leaves.remove(&ha);
+                                        } else {
+                                            leaves.insert(ha, val);
+                                        }
+                                        *dirty_for_slab = true;
+                                        *clock_ref = true;
+                                        *last_epoch = epoch;
+                                        if leaves.is_empty() {
+                                            shard_buckets[n1] = AccountBucket::Empty;
+                                            *emp |= 1u16 << n1;
+                                        }
+                                    }
+                                    AccountBucket::Empty => {
+                                        if !val.is_empty() {
+                                            let mut m = BTreeMap::new();
+                                            m.insert(ha, val);
+                                            shard_buckets[n1] = AccountBucket::Resident {
+                                                leaves: m,
+                                                dirty_for_slab: true,
+                                                clock_ref: true,
+                                                last_epoch: epoch,
+                                            };
+                                        }
+                                    }
+                                    AccountBucket::Blinded { .. } => {
+                                        *fb = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if let Some(e) = err {
+                                *out = Err(e);
+                                continue;
+                            }
+                            if *fb {
+                                continue;
+                            }
+                    }
+
+                    *out = match slot {
+                        AccountShardSlot::Empty => Ok(None),
+                        AccountShardSlot::ColdBlinded { root_hash } => Ok(Some(*root_hash)),
+                        AccountShardSlot::Live(sh) => {
+                            if sh.is_empty() {
+                                Ok(None)
+                            } else {
+                                sh.compute_root().map(Some)
+                            }
+                        }
+                    };
+                }
+            });
+        } else {
+            for s in 0..16usize {
+                let base_b = s << 4;
+                let batch = &acct_updates[s];
+                if !batch.is_empty()
+                    && let AccountShardSlot::Live(sh) = &mut self.account_shards[s]
+                {
+                        let shard_buckets = &mut self.account_buckets[base_b..base_b + 16];
+                        for &(ha, val) in batch {
+                            let n1 = ha.nibble(1) as usize;
+                            let ures = {
+                                let mut prov = SingleAccountShardReveal(shard_buckets);
+                                sh.upsert(&ha, val, 1, epoch, &mut prov)
+                            };
+                            match ures {
+                                Ok(()) => {}
+                                Err(Error::NotFound) => {
+                                    fallback_needed[s] = true;
+                                    break;
+                                }
+                                Err(e) => return Err(e),
+                            }
+                            match &mut shard_buckets[n1] {
+                                AccountBucket::Resident {
+                                    leaves,
+                                    dirty_for_slab,
+                                    clock_ref,
+                                    last_epoch,
+                                } => {
+                                    if val.is_empty() {
+                                        leaves.remove(&ha);
+                                    } else {
+                                        leaves.insert(ha, val);
+                                    }
+                                    *dirty_for_slab = true;
+                                    *clock_ref = true;
+                                    *last_epoch = epoch;
+                                    if leaves.is_empty() {
+                                        shard_buckets[n1] = AccountBucket::Empty;
+                                        emptied_buckets[s] |= 1u16 << n1;
+                                    }
+                                }
+                                AccountBucket::Empty => {
+                                    if !val.is_empty() {
+                                        let mut m = BTreeMap::new();
+                                        m.insert(ha, val);
+                                        shard_buckets[n1] = AccountBucket::Resident {
+                                            leaves: m,
+                                            dirty_for_slab: true,
+                                            clock_ref: true,
+                                            last_epoch: epoch,
+                                        };
+                                    }
+                                }
+                                AccountBucket::Blinded { .. } => {
+                                    fallback_needed[s] = true;
+                                    break;
+                                }
+                            }
+                        }
+                }
+                if !fallback_needed[s] {
+                    results[s] = match &mut self.account_shards[s] {
+                        AccountShardSlot::Empty => Ok(None),
+                        AccountShardSlot::ColdBlinded { root_hash } => Ok(Some(*root_hash)),
+                        AccountShardSlot::Live(sh) => {
+                            if sh.is_empty() {
+                                Ok(None)
+                            } else {
+                                sh.compute_root().map(Some)
+                            }
+                        }
+                    };
+                }
+            }
+        }
+
+        // Handle any rare shard that hit an unrevealed blinded sibling inside SingleAccountShardReveal.
+        let mut any_fallback = false;
+        for (s, &fb) in fallback_needed.iter().enumerate() {
+            if fb {
+                any_fallback = true;
+                for &(ha, val) in &acct_updates[s] {
+                    self.upsert_account_leaf(ha, val, epoch)?;
+                }
+            }
+        }
+
+        // Record tombstones for emptied account buckets and release empty live shards.
+        for s in 0..16usize {
+            let mask = emptied_buckets[s];
+            if mask != 0 {
+                for n1 in 0..16usize {
+                    if (mask & (1u16 << n1)) != 0 {
+                        let pref = PrefixNibbles::from_two_nibbles(s as u8, n1 as u8);
+                        if self.backend.lookup_dir(&ACCOUNT_SCOPE_KEY, pref).is_some() {
+                            self.pending_account_tombstones.insert(((s << 4) | n1) as u8);
+                        }
+                    }
+                }
+            }
+            if let AccountShardSlot::Live(sh) = &self.account_shards[s]
+                && sh.is_empty()
+                && let AccountShardSlot::Live(old) =
+                    core::mem::replace(&mut self.account_shards[s], AccountShardSlot::Empty)
+            {
+                add_r3_stats(&mut self.cumulative_r3_stats, old.stats);
+            }
+        }
+
+        if any_fallback {
+            self.state_root_dirty = true;
+            return self.state_root();
+        }
+
+        let mut shard_hashes: [Option<H256>; 16] = [None; 16];
+        let mut non_empty = 0usize;
+        for (s, r) in results.into_iter().enumerate() {
+            let h_opt = r?;
+            if h_opt.is_some() {
+                non_empty += 1;
+            }
+            shard_hashes[s] = h_opt;
+        }
+
+        let root = if non_empty == 0 {
+            EMPTY_ROOT_HASH
+        } else if non_empty == 1 {
+            self.state_root_dirty = true;
+            return self.state_root();
+        } else {
+            combine_top_shard_hashes(&shard_hashes)
+        };
+
+        self.cached_state_root = root;
+        self.state_root_dirty = false;
+        Ok(root)
     }
 
     /// Roll back a previously applied block using its `UndoDelta` in O(dirty).
@@ -1429,10 +2579,11 @@ impl<B: MerkleSlabBackend> EvmdbTrie<B> {
         for (ha, slots) in &undo.prior_storage {
             let m = fake.storage.entry(*ha).or_default();
             for &(hs, _) in slots {
-                m.insert(hs, LeafVal::EMPTY);
+                m.insert(hs, SlotVal::EMPTY);
             }
         }
-        let _ = self.reveal_batch_coalesced(&fake, false)?;
+        let touched = fake.all_touched_accounts();
+        let _ = self.reveal_batch_coalesced(&fake, &touched, false)?;
 
         // Restore wiped storages first (clear any post-selfdestruct recreated slots).
         for &ha in &undo.wiped_storages {
@@ -1441,9 +2592,13 @@ impl<B: MerkleSlabBackend> EvmdbTrie<B> {
 
         // Restore prior storage slots.
         for (ha, prior_slots) in &undo.prior_storage {
-            let mut slot_map = BTreeMap::new();
+            let mut slot_map = HashMap::with_capacity(prior_slots.len());
             for &(hs, prev_opt) in prior_slots {
-                slot_map.insert(hs, prev_opt.unwrap_or(LeafVal::EMPTY));
+                let sv = match prev_opt {
+                    Some(lv) => SlotVal::from_leaf_val(&lv)?,
+                    None => SlotVal::EMPTY,
+                };
+                slot_map.insert(hs, sv);
             }
             let _ = self.apply_storage_mutations(*ha, &slot_map, epoch)?;
         }
@@ -1467,11 +2622,15 @@ impl<B: MerkleSlabBackend> EvmdbTrie<B> {
 
     fn lookup_resident_slot_leaf(&self, ha: &H256, hs: &H256) -> Option<LeafVal> {
         match self.storage_tries.get(ha) {
-            Some(StorageTrieEntry::ResidentSmall { leaves, .. }) => leaves.get(hs).copied(),
+            Some(StorageTrieEntry::ResidentSmall { leaves, .. }) => {
+                leaves.get(hs).map(|sv| sv.to_leaf_val())
+            }
             Some(StorageTrieEntry::ResidentLarge { buckets, .. }) => {
                 let sn0 = hs.nibble(0) as usize;
                 match &buckets[sn0] {
-                    StorageBucket::Resident { leaves, .. } => leaves.get(hs).copied(),
+                    StorageBucket::Resident { leaves, .. } => {
+                        leaves.get(hs).map(|sv| sv.to_leaf_val())
+                    }
                     _ => None,
                 }
             }
@@ -1482,13 +2641,13 @@ impl<B: MerkleSlabBackend> EvmdbTrie<B> {
     fn snapshot_resident_storage(&self, ha: &H256) -> Vec<(H256, LeafVal)> {
         match self.storage_tries.get(ha) {
             Some(StorageTrieEntry::ResidentSmall { leaves, .. }) => {
-                leaves.iter().map(|(&k, &v)| (k, v)).collect()
+                leaves.iter().map(|(&k, &sv)| (k, sv.to_leaf_val())).collect()
             }
             Some(StorageTrieEntry::ResidentLarge { buckets, .. }) => {
                 let mut out = Vec::new();
                 for b in buckets.iter() {
                     if let StorageBucket::Resident { leaves, .. } = b {
-                        out.extend(leaves.iter().map(|(&k, &v)| (k, v)));
+                        out.extend(leaves.iter().map(|(&k, &sv)| (k, sv.to_leaf_val())));
                     }
                 }
                 out
@@ -1505,6 +2664,7 @@ impl<B: MerkleSlabBackend> EvmdbTrie<B> {
     }
 
     fn wipe_storage_trie(&mut self, ha: H256) {
+        self.reveal_cache.invalidate_scope(&ha.0);
         if let Some(StorageTrieEntry::ResidentLarge { r3, .. }) = self.storage_tries.remove(&ha) {
             add_r3_stats(&mut self.cumulative_r3_stats, r3.total_stats());
         }
@@ -1516,7 +2676,7 @@ impl<B: MerkleSlabBackend> EvmdbTrie<B> {
     fn apply_storage_mutations(
         &mut self,
         ha: H256,
-        slot_map: &BTreeMap<H256, LeafVal>,
+        slot_map: &HashMap<H256, SlotVal>,
         epoch: Epoch,
     ) -> Result<H256> {
         if slot_map.is_empty() {
@@ -1569,12 +2729,15 @@ impl<B: MerkleSlabBackend> EvmdbTrie<B> {
                 clock_ref,
                 last_epoch,
             } => {
-                for (&hs, &lv) in slot_map {
-                    if lv.is_empty() {
+                for (&hs, &sv) in slot_map {
+                    if sv.is_empty() {
                         leaves.remove(&hs);
                     } else {
-                        leaves.insert(hs, lv);
+                        leaves.insert(hs, sv);
                     }
+                }
+                if !self.reveal_cache.is_empty() {
+                    self.reveal_cache.invalidate_scope(&ha.0);
                 }
                 *dirty_for_slab = true;
                 *clock_ref = true;
@@ -1598,79 +2761,218 @@ impl<B: MerkleSlabBackend> EvmdbTrie<B> {
                 clock_ref,
                 last_epoch,
             } => {
-                for (&hs, &lv) in slot_map {
-                    let sn0 = hs.nibble(0) as usize;
-                    // Upsert into ParallelR3 FIRST using PRE-mutation bucket leaves for reveal verification!
-                    let upsert_res = {
-                        let mut prov = StorageBucketReveal {
-                            scope_key: ha.0,
-                            buckets,
-                            backend: &mut self.backend,
-                        };
-                        r3.upsert(&hs, lv, epoch, &mut prov)
-                    };
-                    if let Err(e) = upsert_res {
-                        if is_slab_full(&e) {
-                            // Rebuild ParallelR3 with 2x capacity from all 16 buckets.
-                            self.grow_large_storage_r3(ha, r3, buckets, epoch)?;
-                            let mut prov = StorageBucketReveal {
-                                scope_key: ha.0,
-                                buckets,
-                                backend: &mut self.backend,
-                            };
-                            r3.upsert(&hs, lv, epoch, &mut prov)?;
-                        } else {
-                            self.storage_tries.insert(ha, entry);
-                            return Err(e);
-                        }
-                    }
+                // Partition dirty slots across the 16 shards using compact 35-byte SlotVal
+                // so upsert + bucket update + hash execute IN PARALLEL across all 16 shards!
+                let mut shard_updates: [Vec<(H256, SlotVal)>; 16] =
+                    core::array::from_fn(|_| Vec::new());
+                for (&hs, &sv) in slot_map {
+                    shard_updates[hs.nibble(0) as usize].push((hs, sv));
+                }
 
-                    // Now update the resident bucket with the post-mutation leaf.
-                    match &mut buckets[sn0] {
-                        StorageBucket::Resident {
-                            leaves,
-                            dirty_for_slab,
-                            clock_ref: b_ref,
-                        } => {
-                            if lv.is_empty() {
-                                leaves.remove(&hs);
-                            } else {
-                                leaves.insert(hs, lv);
-                            }
-                            *dirty_for_slab = true;
-                            *b_ref = true;
+                let mut any_blinded_touched = false;
+                let mut active_shards = 0usize;
+                for (s, batch) in shard_updates.iter().enumerate() {
+                    if !batch.is_empty() {
+                        active_shards += 1;
+                        if matches!(buckets[s], StorageBucket::Blinded { .. }) {
+                            any_blinded_touched = true;
                         }
-                        StorageBucket::Empty => {
-                            if !lv.is_empty() {
-                                let mut m = BTreeMap::new();
-                                m.insert(hs, lv);
-                                buckets[sn0] = StorageBucket::Resident {
-                                    leaves: m,
-                                    dirty_for_slab: true,
-                                    clock_ref: true,
-                                };
-                            }
-                        }
-                        StorageBucket::Blinded { .. } => {
-                            // Should already have been revealed; safety fallback.
-                            let mut m = BTreeMap::new();
-                            if !lv.is_empty() {
-                                m.insert(hs, lv);
-                            }
-                            buckets[sn0] = StorageBucket::Resident {
-                                leaves: m,
-                                dirty_for_slab: true,
-                                clock_ref: true,
-                            };
+                        if !self.reveal_cache.is_empty() {
+                            self.reveal_cache.invalidate_overlapping(
+                                &ha.0,
+                                PrefixNibbles::from_one_nibble(s as u8),
+                            );
                         }
                     }
                 }
-                let r = r3.compute_root_with_pool(&self.pool)?;
-                *storage_root = r;
-                *dirty_root = false;
-                *clock_ref = true;
-                *last_epoch = epoch;
-                (r, r == EMPTY_ROOT_HASH)
+
+                if any_blinded_touched {
+                    // Rare safety fallback if a touched shard bucket was still blinded.
+                    for (sn0, batch) in shard_updates.iter().enumerate() {
+                        for &(hs, sv) in batch {
+                            let lv = sv.to_leaf_val();
+                            let upsert_res = {
+                                let mut prov = StorageBucketReveal {
+                                    scope_key: ha.0,
+                                    buckets,
+                                    reveal_cache: &mut self.reveal_cache,
+                                    backend: &mut self.backend,
+                                };
+                                r3.upsert(&hs, lv, epoch, &mut prov)
+                            };
+                            if let Err(e) = upsert_res {
+                                self.storage_tries.insert(ha, entry);
+                                return Err(e);
+                            }
+                            match &mut buckets[sn0] {
+                                StorageBucket::Resident {
+                                    leaves,
+                                    dirty_for_slab,
+                                    clock_ref: b_ref,
+                                } => {
+                                    if sv.is_empty() {
+                                        leaves.remove(&hs);
+                                    } else {
+                                        leaves.insert(hs, sv);
+                                    }
+                                    *dirty_for_slab = true;
+                                    *b_ref = true;
+                                }
+                                StorageBucket::Empty | StorageBucket::Blinded { .. } => {
+                                    let mut m = BTreeMap::new();
+                                    if !sv.is_empty() {
+                                        m.insert(hs, sv);
+                                    }
+                                    buckets[sn0] = StorageBucket::Resident {
+                                        leaves: m,
+                                        dirty_for_slab: true,
+                                        clock_ref: true,
+                                    };
+                                }
+                            }
+                        }
+                    }
+                    let r = r3.compute_root_with_pool(&self.pool)?;
+                    *storage_root = r;
+                    *dirty_root = false;
+                    *clock_ref = true;
+                    *last_epoch = epoch;
+                    (r, r == EMPTY_ROOT_HASH)
+                } else {
+                    let worker_count = self.pool.num_threads().clamp(1, 16);
+                    if worker_count > 1 && (active_shards >= 2 || slot_map.len() >= 16) {
+                        struct SyncPtr<T>(*mut T);
+                        // SAFETY: WorkerPool assigns strictly disjoint shard indices 0..16.
+                        unsafe impl<T: Send> Sync for SyncPtr<T> {}
+                        impl<T> SyncPtr<T> {
+                            #[inline]
+                            fn ptr(&self) -> *mut T {
+                                self.0
+                            }
+                        }
+
+                        let mut results: [Result<()>; 16] = core::array::from_fn(|_| Ok(()));
+                        let shards_ptr = SyncPtr(r3.shards_mut().as_mut_ptr());
+                        let buckets_ptr = SyncPtr(buckets.as_mut_ptr());
+                        let res_ptr = SyncPtr(results.as_mut_ptr());
+
+                        self.pool.execute_n(worker_count, |w, nw| {
+                            let chunk = 16usize.div_ceil(nw);
+                            let base = w * chunk;
+                            let end = (base + chunk).min(16);
+                            for (s, batch) in shard_updates.iter().enumerate().take(end).skip(base) {
+                                // SAFETY: Index `s` is uniquely assigned to worker `w` and < 16.
+                                let shard = unsafe { &mut *shards_ptr.ptr().add(s) };
+                                // SAFETY: Index `s` is uniquely assigned to worker `w` and < 16.
+                                let bucket = unsafe { &mut *buckets_ptr.ptr().add(s) };
+                                // SAFETY: Index `s` is uniquely assigned to worker `w` and < 16.
+                                let out = unsafe { &mut *res_ptr.ptr().add(s) };
+                                for &(hs, sv) in batch {
+                                    let lv = sv.to_leaf_val();
+                                    let ures = {
+                                        let mut prov = SingleSlotBucketReveal(bucket);
+                                        shard.upsert(&hs, lv, 1, epoch, &mut prov)
+                                    };
+                                    if let Err(e) = ures {
+                                        *out = Err(e);
+                                        break;
+                                    }
+                                    match bucket {
+                                        StorageBucket::Resident {
+                                            leaves,
+                                            dirty_for_slab,
+                                            clock_ref: b_ref,
+                                        } => {
+                                            if sv.is_empty() {
+                                                leaves.remove(&hs);
+                                            } else {
+                                                leaves.insert(hs, sv);
+                                            }
+                                            *dirty_for_slab = true;
+                                            *b_ref = true;
+                                        }
+                                        StorageBucket::Empty => {
+                                            if !sv.is_empty() {
+                                                let mut m = BTreeMap::new();
+                                                m.insert(hs, sv);
+                                                *bucket = StorageBucket::Resident {
+                                                    leaves: m,
+                                                    dirty_for_slab: true,
+                                                    clock_ref: true,
+                                                };
+                                            }
+                                        }
+                                        StorageBucket::Blinded { .. } => {}
+                                    }
+                                }
+                                if out.is_ok()
+                                    && let Err(e) = shard.compute_root()
+                                {
+                                    *out = Err(e);
+                                }
+                            }
+                        });
+                        for r in results {
+                            if let Err(e) = r {
+                                self.storage_tries.insert(ha, entry);
+                                return Err(e);
+                            }
+                        }
+                    } else {
+                        for (s, batch) in shard_updates.iter().enumerate() {
+                            let shard = &mut r3.shards_mut()[s];
+                            let bucket = &mut buckets[s];
+                            for &(hs, sv) in batch {
+                                let lv = sv.to_leaf_val();
+                                let ures = {
+                                    let mut prov = SingleSlotBucketReveal(bucket);
+                                    shard.upsert(&hs, lv, 1, epoch, &mut prov)
+                                };
+                                if let Err(e) = ures {
+                                    self.storage_tries.insert(ha, entry);
+                                    return Err(e);
+                                }
+                                match bucket {
+                                    StorageBucket::Resident {
+                                        leaves,
+                                        dirty_for_slab,
+                                        clock_ref: b_ref,
+                                    } => {
+                                        if sv.is_empty() {
+                                            leaves.remove(&hs);
+                                        } else {
+                                            leaves.insert(hs, sv);
+                                        }
+                                        *dirty_for_slab = true;
+                                        *b_ref = true;
+                                    }
+                                    StorageBucket::Empty => {
+                                        if !sv.is_empty() {
+                                            let mut m = BTreeMap::new();
+                                            m.insert(hs, sv);
+                                            *bucket = StorageBucket::Resident {
+                                                leaves: m,
+                                                dirty_for_slab: true,
+                                                clock_ref: true,
+                                            };
+                                        }
+                                    }
+                                    StorageBucket::Blinded { .. } => {}
+                                }
+                            }
+                            if let Err(e) = shard.compute_root() {
+                                self.storage_tries.insert(ha, entry);
+                                return Err(e);
+                            }
+                        }
+                    }
+                    let r = r3.finalize_root_after_shards()?;
+                    *storage_root = r;
+                    *dirty_root = false;
+                    *clock_ref = true;
+                    *last_epoch = epoch;
+                    (r, r == EMPTY_ROOT_HASH)
+                }
             }
             StorageTrieEntry::Blinded { .. } => {
                 self.storage_tries.insert(ha, entry);
@@ -1704,14 +3006,17 @@ impl<B: MerkleSlabBackend> EvmdbTrie<B> {
             return Ok(());
         };
 
-        let cap = self.config.nodes_per_shard.max((leaves.len() / 4) + 128);
-        let mut r3 = ParallelR3::new(cap);
-        let mut noop = NoopReveal;
-        let mut maps: [BTreeMap<H256, LeafVal>; 16] = core::array::from_fn(|_| BTreeMap::new());
-        for (k, v) in leaves {
-            r3.upsert(&k, v, epoch, &mut noop)?;
-            maps[k.nibble(0) as usize].insert(k, v);
+        let init_cap = (leaves.len() / 32).clamp(256, 8192);
+        let mut r3 = ParallelR3::new_auto_grow(init_cap);
+        let mut shard_batches: [Vec<(H256, LeafVal)>; 16] = core::array::from_fn(|_| Vec::new());
+        let mut maps: [BTreeMap<H256, SlotVal>; 16] = core::array::from_fn(|_| BTreeMap::new());
+        for (k, sv) in leaves {
+            let s = k.nibble(0) as usize;
+            shard_batches[s].push((k, sv.to_leaf_val()));
+            maps[s].insert(k, sv);
         }
+        r3.upsert_sharded_with_pool(&shard_batches, epoch, &self.pool)?;
+
         let mut buckets: [StorageBucket; 16] = core::array::from_fn(|_| StorageBucket::Empty);
         for (i, m) in maps.into_iter().enumerate() {
             if !m.is_empty() {
@@ -1736,61 +3041,6 @@ impl<B: MerkleSlabBackend> EvmdbTrie<B> {
         Ok(())
     }
 
-    fn grow_large_storage_r3(
-        &mut self,
-        ha: H256,
-        r3: &mut Box<ParallelR3>,
-        buckets: &mut Box<[StorageBucket; 16]>,
-        epoch: Epoch,
-    ) -> Result<()> {
-        // Reveal any still-blinded buckets for this scope so we can rebuild cleanly.
-        let mut queries = Vec::new();
-        let mut nibs = Vec::new();
-        for (nib, b) in buckets.iter().enumerate() {
-            if matches!(b, StorageBucket::Blinded { .. }) {
-                queries.push(RevealQuery {
-                    scope_key: ha.0,
-                    prefix: PrefixNibbles::from_one_nibble(nib as u8),
-                });
-                nibs.push(nib);
-            }
-        }
-        if !queries.is_empty() {
-            let res = self.backend.read_batch(&queries)?;
-            for (nib, leaves) in nibs.into_iter().zip(res) {
-                let mut m = BTreeMap::new();
-                for (k, v) in leaves {
-                    m.insert(k, v);
-                }
-                buckets[nib] = StorageBucket::Resident {
-                    leaves: m,
-                    dirty_for_slab: false,
-                    clock_ref: true,
-                };
-            }
-        }
-        let total_leaves: usize = buckets
-            .iter()
-            .map(|b| match b {
-                StorageBucket::Resident { leaves, .. } => leaves.len(),
-                _ => 0,
-            })
-            .sum();
-        let new_cap = (total_leaves / 2 + 256).max(self.config.nodes_per_shard * 2);
-        add_r3_stats(&mut self.cumulative_r3_stats, r3.total_stats());
-        let mut new_r3 = ParallelR3::new(new_cap);
-        let mut noop = NoopReveal;
-        for b in buckets.iter() {
-            if let StorageBucket::Resident { leaves, .. } = b {
-                for (&k, &v) in leaves {
-                    new_r3.upsert(&k, v, epoch, &mut noop)?;
-                }
-            }
-        }
-        **r3 = new_r3;
-        Ok(())
-    }
-
     fn upsert_account_leaf(&mut self, ha: H256, val: LeafVal, epoch: Epoch) -> Result<()> {
         let n0 = ha.nibble(0) as usize;
         let n1 = ha.nibble(1) as usize;
@@ -1800,10 +3050,9 @@ impl<B: MerkleSlabBackend> EvmdbTrie<B> {
             if val.is_empty() {
                 return Ok(());
             }
-            self.account_shards[n0] = AccountShardSlot::Live(Box::new(R3Shard::new(
-                n0 as u8,
-                self.config.nodes_per_shard,
-            )));
+            let init_cap = self.config.nodes_per_shard.clamp(64, 4096);
+            self.account_shards[n0] =
+                AccountShardSlot::Live(Box::new(R3Shard::new_auto_grow(n0 as u8, init_cap)));
         }
 
         if !val.is_empty() {
@@ -1826,6 +3075,7 @@ impl<B: MerkleSlabBackend> EvmdbTrie<B> {
             let mut prov = BucketReveal {
                 scope_key: ACCOUNT_SCOPE_KEY,
                 buckets: &self.account_buckets,
+                reveal_cache: &mut self.reveal_cache,
                 backend: &mut self.backend,
             };
             shard_box.upsert(&ha, val, 1, epoch, &mut prov)
@@ -1837,6 +3087,7 @@ impl<B: MerkleSlabBackend> EvmdbTrie<B> {
                 let mut prov = BucketReveal {
                     scope_key: ACCOUNT_SCOPE_KEY,
                     buckets: &self.account_buckets,
+                    reveal_cache: &mut self.reveal_cache,
                     backend: &mut self.backend,
                 };
                 shard_box.upsert(&ha, val, 1, epoch, &mut prov)?;
@@ -1895,6 +3146,10 @@ impl<B: MerkleSlabBackend> EvmdbTrie<B> {
                 ));
             }
         }
+        self.reveal_cache.invalidate_overlapping(
+            &ACCOUNT_SCOPE_KEY,
+            PrefixNibbles::from_two_nibbles(n0 as u8, n1 as u8),
+        );
         Ok(())
     }
 
@@ -1920,7 +3175,7 @@ impl<B: MerkleSlabBackend> EvmdbTrie<B> {
             }
         }
         if !queries.is_empty() {
-            let res = self.backend.read_batch(&queries)?;
+            let res = self.read_batch_with_hints(&queries, false)?;
             for (bidx, leaves) in idxs.into_iter().zip(res) {
                 let mut m = BTreeMap::new();
                 for (k, v) in leaves {
@@ -1997,10 +3252,13 @@ impl<B: MerkleSlabBackend> EvmdbTrie<B> {
                 self.account_shards[sole_nib],
                 AccountShardSlot::ColdBlinded { .. }
             ) {
-                let res = self.backend.read_batch(&[RevealQuery {
-                    scope_key: ACCOUNT_SCOPE_KEY,
-                    prefix: PrefixNibbles::from_one_nibble(sole_nib as u8),
-                }])?;
+                let res = self.read_batch_with_hints(
+                    &[RevealQuery {
+                        scope_key: ACCOUNT_SCOPE_KEY,
+                        prefix: PrefixNibbles::from_one_nibble(sole_nib as u8),
+                    }],
+                    false,
+                )?;
                 let leaves = res.into_iter().next().unwrap_or_default();
                 let epoch = self.current_epoch;
                 self.hydrate_cold_account_shard(sole_nib as u8, leaves, epoch)?;
@@ -2100,12 +3358,13 @@ impl<B: MerkleSlabBackend> EvmdbTrie<B> {
         let bidx = ((n0 as usize) << 4) | (n1 as usize);
 
         if matches!(self.account_buckets[bidx], AccountBucket::Blinded { .. }) {
-            let res = self.backend.read_batch(&[RevealQuery {
-                scope_key: ACCOUNT_SCOPE_KEY,
-                prefix: PrefixNibbles::from_two_nibbles(n0, n1),
-            }])?;
-            self.cold_reveal_batches += 1;
-            self.cold_reveal_queries += 1;
+            let res = self.read_batch_with_hints(
+                &[RevealQuery {
+                    scope_key: ACCOUNT_SCOPE_KEY,
+                    prefix: PrefixNibbles::from_two_nibbles(n0, n1),
+                }],
+                true,
+            )?;
             let leaves = res.into_iter().next().unwrap_or_default();
             let mut map = BTreeMap::new();
             for (k, v) in leaves {
@@ -2147,12 +3406,13 @@ impl<B: MerkleSlabBackend> EvmdbTrie<B> {
             self.storage_tries.get(&ha),
             Some(StorageTrieEntry::Blinded { .. })
         ) {
-            let res = self.backend.read_batch(&[RevealQuery {
-                scope_key: ha.0,
-                prefix: PrefixNibbles::EMPTY,
-            }])?;
-            self.cold_reveal_batches += 1;
-            self.cold_reveal_queries += 1;
+            let res = self.read_batch_with_hints(
+                &[RevealQuery {
+                    scope_key: ha.0,
+                    prefix: PrefixNibbles::EMPTY,
+                }],
+                true,
+            )?;
             let leaves = res.into_iter().next().unwrap_or_default();
             let epoch = self.current_epoch;
             self.hydrate_blinded_storage(ha, leaves, epoch)?;
@@ -2161,16 +3421,17 @@ impl<B: MerkleSlabBackend> EvmdbTrie<B> {
         {
             let sn0 = hs.nibble(0);
             if matches!(buckets[sn0 as usize], StorageBucket::Blinded { .. }) {
-                let res = self.backend.read_batch(&[RevealQuery {
-                    scope_key: ha.0,
-                    prefix: PrefixNibbles::from_one_nibble(sn0),
-                }])?;
-                self.cold_reveal_batches += 1;
-                self.cold_reveal_queries += 1;
+                let res = self.read_batch_with_hints(
+                    &[RevealQuery {
+                        scope_key: ha.0,
+                        prefix: PrefixNibbles::from_one_nibble(sn0),
+                    }],
+                    true,
+                )?;
                 let leaves = res.into_iter().next().unwrap_or_default();
                 let mut map = BTreeMap::new();
                 for (k, v) in leaves {
-                    map.insert(k, v);
+                    map.insert(k, SlotVal::from_leaf_val(&v)?);
                 }
                 if let Some(StorageTrieEntry::ResidentLarge { buckets, .. }) =
                     self.storage_tries.get_mut(&ha)
@@ -2200,12 +3461,13 @@ impl<B: MerkleSlabBackend> EvmdbTrie<B> {
             self.storage_tries.get(&ha),
             Some(StorageTrieEntry::Blinded { .. })
         ) {
-            let res = self.backend.read_batch(&[RevealQuery {
-                scope_key: ha.0,
-                prefix: PrefixNibbles::EMPTY,
-            }])?;
-            self.cold_reveal_batches += 1;
-            self.cold_reveal_queries += 1;
+            let res = self.read_batch_with_hints(
+                &[RevealQuery {
+                    scope_key: ha.0,
+                    prefix: PrefixNibbles::EMPTY,
+                }],
+                true,
+            )?;
             let leaves = res.into_iter().next().unwrap_or_default();
             let epoch = self.current_epoch;
             self.hydrate_blinded_storage(ha, leaves, epoch)?;
@@ -2224,16 +3486,14 @@ impl<B: MerkleSlabBackend> EvmdbTrie<B> {
                 }
             }
             if !queries.is_empty() {
-                let res = self.backend.read_batch(&queries)?;
-                self.cold_reveal_batches += 1;
-                self.cold_reveal_queries += queries.len() as u64;
+                let res = self.read_batch_with_hints(&queries, true)?;
                 if let Some(StorageTrieEntry::ResidentLarge { buckets, .. }) =
                     self.storage_tries.get_mut(&ha)
                 {
                     for (nib, leaves) in nibs.into_iter().zip(res) {
                         let mut map = BTreeMap::new();
                         for (k, v) in leaves {
-                            map.insert(k, v);
+                            map.insert(k, SlotVal::from_leaf_val(&v)?);
                         }
                         buckets[nib] = if map.is_empty() {
                             StorageBucket::Empty
@@ -2271,126 +3531,193 @@ impl<B: MerkleSlabBackend> EvmdbTrie<B> {
     /// all dirty evicted summaries into ONE immutable flat CRC32C slab.
     pub fn enforce_ram_budget(&mut self, block_num: BlockNum) -> Result<u64> {
         let _ = self.state_root()?;
-        if self.resident_ram_bytes() <= self.config.max_ram_bytes {
+        let mut ram = self.resident_ram_bytes();
+        if ram <= self.config.max_ram_bytes {
             return Ok(0);
         }
 
         let target = (self.config.max_ram_bytes * 3) / 4;
         let mut pending_summaries: Vec<SubtreeSummary> = Vec::new();
         let mut evicted_count = 0u64;
+        let min_reader_epoch = self.current_epoch.saturating_add(1);
 
-        // 0. First re-blind cold 1-nibble buckets inside large hot storage tries
-        // (only if the scope is already sharded on disk, or flushing all buckets together).
-        for (&ha, entry) in &mut self.storage_tries {
-            if self
-                .backend
-                .lookup_dir(&ha.0, PrefixNibbles::EMPTY)
-                .is_some()
-            {
-                continue;
+        // -1. CLOCK-evict cold co-located reveal hints first (zero disk writes needed!).
+        if !self.reveal_cache.is_empty() && ram > target {
+            let before = self.reveal_cache.ram_bytes();
+            let non_cache_ram = ram.saturating_sub(before);
+            let cache_target = target.saturating_sub(non_cache_ram);
+            let cache_evicted = self.reveal_cache.evict_clock_to(cache_target);
+            let after = self.reveal_cache.ram_bytes();
+            ram = ram.saturating_sub(before.saturating_sub(after));
+            evicted_count += cache_evicted;
+            if ram <= target {
+                return Ok(evicted_count);
             }
-            if let StorageTrieEntry::ResidentLarge {
-                r3,
-                buckets,
-                storage_root,
-                ..
-            } = entry
-            {
-                let mut reblinded_any = false;
-                for (nib, b) in buckets.iter_mut().enumerate() {
-                    let evict_b = match b {
-                        StorageBucket::Resident { clock_ref, .. } => {
-                            if *clock_ref {
-                                *clock_ref = false;
-                                false
-                            } else {
-                                true
-                            }
-                        }
-                        _ => false,
-                    };
-                    if evict_b {
-                        let prev = core::mem::replace(b, StorageBucket::Empty);
-                        if let StorageBucket::Resident {
-                            leaves,
-                            dirty_for_slab,
-                            ..
-                        } = prev
-                        {
-                            let cnt = leaves.len() as u32;
-                            if dirty_for_slab && cnt > 0 {
-                                pending_summaries.push(build_bucket_summary(
-                                    ha.0,
-                                    PrefixNibbles::from_one_nibble(nib as u8),
-                                    *storage_root,
-                                    leaves,
-                                ));
-                            }
-                            *b = if cnt == 0 {
-                                StorageBucket::Empty
-                            } else {
-                                StorageBucket::Blinded { leaf_count: cnt }
-                            };
-                            reblinded_any = true;
-                            evicted_count += 1;
+        }
+
+        // 0a. First re-blind cold internal R3Shard nodes inside large hot storage tries
+        // (zero disk writes! Compact StorageBuckets remain resident in RAM so subsequent
+        // hot block writes reveal only touched stubs in O(log N + K) without disk I/O).
+        if ram > target {
+            for entry in self.storage_tries.values_mut() {
+                if ram <= target {
+                    break;
+                }
+                if let StorageTrieEntry::ResidentLarge { r3, .. } = entry {
+                    let before_r3 = r3.live_ram_bytes();
+                    if before_r3 > 0 {
+                        r3.set_watermarks(1, 2);
+                        let freed = r3.evict_all(min_reader_epoch);
+                        if freed > 0 {
+                            let after_r3 = r3.live_ram_bytes();
+                            ram = ram.saturating_sub(before_r3.saturating_sub(after_r3));
+                            self.subtrees_evicted += freed;
+                            evicted_count += freed;
                         }
                     }
                 }
-                if reblinded_any {
-                    r3.set_watermarks(1, 2);
-                    let _ = r3.evict_all(self.current_epoch.saturating_add(1));
+            }
+        }
+
+        // 0b. Re-blind cold 1-nibble buckets inside large hot storage tries
+        // (only if the scope is already sharded on disk).
+        if ram > target {
+            for (&ha, entry) in &mut self.storage_tries {
+                if ram <= target {
+                    break;
+                }
+                if self
+                    .backend
+                    .lookup_dir(&ha.0, PrefixNibbles::EMPTY)
+                    .is_some()
+                {
+                    continue;
+                }
+                if let StorageTrieEntry::ResidentLarge {
+                    r3,
+                    buckets,
+                    storage_root,
+                    ..
+                } = entry
+                {
+                    let mut reblinded_any = false;
+                    for (nib, b) in buckets.iter_mut().enumerate() {
+                        if ram <= target {
+                            break;
+                        }
+                        let evict_b = match b {
+                            StorageBucket::Resident { clock_ref, .. } => {
+                                if *clock_ref {
+                                    *clock_ref = false;
+                                    false
+                                } else {
+                                    true
+                                }
+                            }
+                            _ => false,
+                        };
+                        if evict_b {
+                            let freed_b = b.ram_bytes();
+                            let prev = core::mem::replace(b, StorageBucket::Empty);
+                            if let StorageBucket::Resident {
+                                leaves,
+                                dirty_for_slab,
+                                ..
+                            } = prev
+                            {
+                                let cnt = leaves.len() as u32;
+                                if dirty_for_slab && cnt > 0 {
+                                    pending_summaries.push(build_slot_bucket_summary(
+                                        ha.0,
+                                        PrefixNibbles::from_one_nibble(nib as u8),
+                                        *storage_root,
+                                        leaves,
+                                    ));
+                                }
+                                *b = if cnt == 0 {
+                                    StorageBucket::Empty
+                                } else {
+                                    StorageBucket::Blinded { leaf_count: cnt }
+                                };
+                                ram = ram.saturating_sub(freed_b);
+                                reblinded_any = true;
+                                evicted_count += 1;
+                            }
+                        }
+                    }
+                    if reblinded_any {
+                        let before_r3 = r3.live_ram_bytes();
+                        r3.set_watermarks(1, 2);
+                        let _ = r3.evict_all(min_reader_epoch);
+                        let after_r3 = r3.live_ram_bytes();
+                        ram = ram.saturating_sub(before_r3.saturating_sub(after_r3));
+                    }
                 }
             }
         }
 
         // 1. CLOCK sweep over resident storage tries (two passes: second-chance, then evict).
-        let mut storage_keys: Vec<H256> = self.storage_tries.keys().copied().collect();
-        storage_keys.sort_unstable();
-        let n_storage = storage_keys.len();
-        if n_storage > 0 {
-            let start = self.storage_clock_cursor % n_storage;
-            let mut visited = 0usize;
-            for pass in 0..2u8 {
-                for step in 0..n_storage {
-                    if self.resident_ram_bytes() <= target {
+        if ram > target && !self.storage_tries.is_empty() {
+            let mut storage_keys: Vec<H256> = self
+                .storage_tries
+                .iter()
+                .filter_map(|(&k, v)| match v {
+                    StorageTrieEntry::Blinded { .. } => None,
+                    _ => Some(k),
+                })
+                .collect();
+            storage_keys.sort_unstable();
+            let n_storage = storage_keys.len();
+            if n_storage > 0 {
+                let start = self.storage_clock_cursor % n_storage;
+                let mut visited = 0usize;
+                for pass in 0..2u8 {
+                    for step in 0..n_storage {
+                        if ram <= target {
+                            break;
+                        }
+                        let idx = (start + step) % n_storage;
+                        visited = (idx + 1) % n_storage;
+                        let ha = storage_keys[idx];
+                        let evict_now = match self.storage_tries.get_mut(&ha) {
+                            Some(StorageTrieEntry::ResidentSmall { clock_ref, .. })
+                            | Some(StorageTrieEntry::ResidentLarge { clock_ref, .. }) => {
+                                if *clock_ref && pass == 0 {
+                                    *clock_ref = false;
+                                    false
+                                } else {
+                                    true
+                                }
+                            }
+                            _ => false,
+                        };
+                        if evict_now && let Some(entry) = self.storage_tries.remove(&ha) {
+                            let freed_ram = entry.ram_bytes();
+                            let blinded = self.evict_storage_entry_to_summaries(
+                                ha,
+                                entry,
+                                &mut pending_summaries,
+                            );
+                            self.storage_tries.insert(ha, blinded);
+                            ram = ram.saturating_sub(freed_ram);
+                            self.storage_tries_evicted += 1;
+                            self.subtrees_evicted += 1;
+                            evicted_count += 1;
+                        }
+                    }
+                    if ram <= target {
                         break;
                     }
-                    let idx = (start + step) % n_storage;
-                    visited = (idx + 1) % n_storage;
-                    let ha = storage_keys[idx];
-                    let evict_now = match self.storage_tries.get_mut(&ha) {
-                        Some(StorageTrieEntry::ResidentSmall { clock_ref, .. })
-                        | Some(StorageTrieEntry::ResidentLarge { clock_ref, .. }) => {
-                            if *clock_ref && pass == 0 {
-                                *clock_ref = false;
-                                false
-                            } else {
-                                true
-                            }
-                        }
-                        _ => false,
-                    };
-                    if evict_now && let Some(entry) = self.storage_tries.remove(&ha) {
-                        let blinded = self.evict_storage_entry_to_summaries(
-                            ha,
-                            entry,
-                            &mut pending_summaries,
-                        );
-                        self.storage_tries.insert(ha, blinded);
-                        self.storage_tries_evicted += 1;
-                        self.subtrees_evicted += 1;
-                        evicted_count += 1;
-                    }
                 }
+                self.storage_clock_cursor = visited;
             }
-            self.storage_clock_cursor = visited;
         }
 
         // 2. CLOCK sweep over the 256 two-nibble account buckets.
-        if self.resident_ram_bytes() > target {
+        if ram > target {
             for pass in 0..2u8 {
                 for _ in 0..256 {
-                    if self.resident_ram_bytes() <= target {
+                    if ram <= target {
                         break;
                     }
                     let bidx = self.account_clock_hand;
@@ -2407,6 +3734,7 @@ impl<B: MerkleSlabBackend> EvmdbTrie<B> {
                         _ => false,
                     };
                     if evict_now {
+                        let freed_b = self.account_buckets[bidx].ram_bytes();
                         let prev = core::mem::replace(
                             &mut self.account_buckets[bidx],
                             AccountBucket::Empty,
@@ -2435,10 +3763,14 @@ impl<B: MerkleSlabBackend> EvmdbTrie<B> {
                             } else {
                                 AccountBucket::Blinded { leaf_count: count }
                             };
+                            ram = ram.saturating_sub(freed_b);
                             self.subtrees_evicted += 1;
                             evicted_count += 1;
                         }
                     }
+                }
+                if ram <= target {
+                    break;
                 }
             }
         }
@@ -2453,13 +3785,18 @@ impl<B: MerkleSlabBackend> EvmdbTrie<B> {
 
         // 5. Trigger internal R3Shard CLOCK re-blinding on live shards (replaces cold
         // internal TrieNode subtrees with 32-byte NodeRef::Blinded stubs!).
-        let min_reader_epoch = self.current_epoch.saturating_add(1);
-        if self.resident_ram_bytes() > target {
+        if ram > target {
             for slot in &mut self.account_shards {
+                if ram <= target {
+                    break;
+                }
                 if let AccountShardSlot::Live(sh) = slot {
+                    let before_sh = sh.live_ram_bytes();
                     sh.set_watermarks(1, 2);
                     let freed = sh.evict_to_watermark(min_reader_epoch);
                     if freed > 0 {
+                        let after_sh = sh.live_ram_bytes();
+                        ram = ram.saturating_sub(before_sh.saturating_sub(after_sh));
                         self.subtrees_evicted += freed;
                         evicted_count += freed;
                     }
@@ -2470,11 +3807,10 @@ impl<B: MerkleSlabBackend> EvmdbTrie<B> {
         // 6. If RAM STILL exceeds max_ram_bytes (e.g. ultra-tiny budget), evict entire cold
         // live R3Shards to 32-byte ColdBlinded { root_hash } stubs (first flushing any
         // remaining dirty buckets inside those shards).
-        if self.resident_ram_bytes() > self.config.max_ram_bytes {
+        if ram > self.config.max_ram_bytes {
             let mut shard_flush = Vec::new();
-            let mut shards_to_blind = Vec::new();
             for _ in 0..16 {
-                if self.resident_ram_bytes() <= target {
+                if ram <= target {
                     break;
                 }
                 let s = self.shard_clock_hand;
@@ -2483,12 +3819,14 @@ impl<B: MerkleSlabBackend> EvmdbTrie<B> {
                     if sh.is_empty() {
                         continue;
                     }
+                    let shard_ram = LIVE_SHARD_BASE_RAM_BYTES + sh.live_ram_bytes();
                     let root_hash = sh.compute_root()?;
                     // Flush all resident buckets of shard s first so slab has 100% of leaves.
                     let base = s << 4;
                     for n1 in 0..16usize {
                         let bidx = base + n1;
                         if matches!(self.account_buckets[bidx], AccountBucket::Resident { .. }) {
+                            let freed_b = self.account_buckets[bidx].ram_bytes();
                             let prev = core::mem::replace(
                                 &mut self.account_buckets[bidx],
                                 AccountBucket::Empty,
@@ -2514,10 +3852,10 @@ impl<B: MerkleSlabBackend> EvmdbTrie<B> {
                                 } else {
                                     AccountBucket::Blinded { leaf_count: count }
                                 };
+                                ram = ram.saturating_sub(freed_b);
                             }
                         }
                     }
-                    shards_to_blind.push((s, root_hash));
                     // Estimate remaining RAM early by replacing shard right after flushing.
                     if let AccountShardSlot::Live(old) = core::mem::replace(
                         &mut self.account_shards[s],
@@ -2525,6 +3863,7 @@ impl<B: MerkleSlabBackend> EvmdbTrie<B> {
                     ) {
                         add_r3_stats(&mut self.cumulative_r3_stats, old.stats);
                     }
+                    ram = ram.saturating_sub(shard_ram);
                     self.account_shards_evicted += 1;
                     self.subtrees_evicted += 1;
                     evicted_count += 1;
@@ -2533,7 +3872,6 @@ impl<B: MerkleSlabBackend> EvmdbTrie<B> {
             if !shard_flush.is_empty() {
                 let _ = self.backend.write_slab(block_num, &mut shard_flush)?;
             }
-            let _ = shards_to_blind;
         }
 
         Ok(evicted_count)
@@ -2561,7 +3899,7 @@ impl<B: MerkleSlabBackend> EvmdbTrie<B> {
             } => {
                 let count = leaves.len() as u32;
                 if dirty_for_slab {
-                    out.push(build_bucket_summary(
+                    out.push(build_slot_bucket_summary(
                         ha.0,
                         PrefixNibbles::EMPTY,
                         storage_root,
@@ -2583,7 +3921,7 @@ impl<B: MerkleSlabBackend> EvmdbTrie<B> {
                 let mut total_leaves = 0u32;
                 let mut wrote_non_empty = false;
                 let mut wrote_tombstone = false;
-                let mut fallback_bucket: Option<(u8, BTreeMap<H256, LeafVal>)> = None;
+                let mut fallback_bucket: Option<(u8, BTreeMap<H256, SlotVal>)> = None;
                 for (nib, b) in buckets.into_iter().enumerate() {
                     match b {
                         StorageBucket::Empty => {}
@@ -2603,7 +3941,7 @@ impl<B: MerkleSlabBackend> EvmdbTrie<B> {
                                     out.push(SubtreeSummary::tombstone(ha.0, pref));
                                     wrote_tombstone = true;
                                 } else {
-                                    out.push(build_bucket_summary(
+                                    out.push(build_slot_bucket_summary(
                                         ha.0,
                                         pref,
                                         storage_root,
@@ -2621,7 +3959,7 @@ impl<B: MerkleSlabBackend> EvmdbTrie<B> {
                     && !wrote_non_empty
                     && let Some((nib, leaves)) = fallback_bucket
                 {
-                    out.push(build_bucket_summary(
+                    out.push(build_slot_bucket_summary(
                         ha.0,
                         PrefixNibbles::from_one_nibble(nib),
                         storage_root,
@@ -2678,12 +4016,24 @@ impl<B: MerkleSlabBackend> EvmdbTrie<B> {
                 if leaves.is_empty() {
                     dirty_summaries.push(SubtreeSummary::tombstone(ACCOUNT_SCOPE_KEY, pref));
                 } else {
-                    dirty_summaries.push(build_bucket_summary(
-                        ACCOUNT_SCOPE_KEY,
-                        pref,
-                        H256::ZERO,
-                        leaves.clone(),
-                    ));
+                    let mut child_mask = 0u16;
+                    let depth = pref.len();
+                    if depth < 64 {
+                        for k in leaves.keys() {
+                            child_mask |= 1u16 << (k.nibble(depth) as u16);
+                        }
+                    }
+                    let vec_leaves: Vec<(H256, LeafVal)> =
+                        leaves.iter().map(|(&k, &v)| (k, v)).collect();
+                    dirty_summaries.push(SubtreeSummary {
+                        scope_key: ACCOUNT_SCOPE_KEY,
+                        prefix: pref,
+                        root_hash: H256::ZERO,
+                        inline_len: 0,
+                        inline_bytes: [0u8; 32],
+                        child_mask,
+                        leaves: vec_leaves,
+                    });
                 }
                 *dirty_for_slab = false;
             }
@@ -2704,11 +4054,11 @@ impl<B: MerkleSlabBackend> EvmdbTrie<B> {
                             dirty_summaries
                                 .push(SubtreeSummary::tombstone(ha.0, PrefixNibbles::EMPTY));
                         } else {
-                            dirty_summaries.push(build_bucket_summary(
+                            dirty_summaries.push(build_slot_bucket_summary_ref(
                                 ha.0,
                                 PrefixNibbles::EMPTY,
                                 *storage_root,
-                                leaves.clone(),
+                                leaves,
                             ));
                         }
                         *dirty_for_slab = false;
@@ -2734,11 +4084,11 @@ impl<B: MerkleSlabBackend> EvmdbTrie<B> {
                                 dirty_summaries.push(SubtreeSummary::tombstone(ha.0, pref));
                                 wrote_tombstone = true;
                             } else {
-                                dirty_summaries.push(build_bucket_summary(
+                                dirty_summaries.push(build_slot_bucket_summary_ref(
                                     ha.0,
                                     pref,
                                     *storage_root,
-                                    leaves.clone(),
+                                    leaves,
                                 ));
                                 wrote_non_empty = true;
                             }
@@ -2751,11 +4101,11 @@ impl<B: MerkleSlabBackend> EvmdbTrie<B> {
                                 && !leaves.is_empty()
                             {
                                 let pref = PrefixNibbles::from_one_nibble(nib as u8);
-                                dirty_summaries.push(build_bucket_summary(
+                                dirty_summaries.push(build_slot_bucket_summary_ref(
                                     ha.0,
                                     pref,
                                     *storage_root,
-                                    leaves.clone(),
+                                    leaves,
                                 ));
                                 break;
                             }
@@ -2840,6 +4190,43 @@ fn build_bucket_summary(
         }
     }
     let vec_leaves: Vec<(H256, LeafVal)> = leaves.into_iter().collect();
+    SubtreeSummary {
+        scope_key,
+        prefix,
+        root_hash,
+        inline_len: 0,
+        inline_bytes: [0u8; 32],
+        child_mask,
+        leaves: vec_leaves,
+    }
+}
+
+fn build_slot_bucket_summary(
+    scope_key: [u8; 32],
+    prefix: PrefixNibbles,
+    root_hash: H256,
+    leaves: BTreeMap<H256, SlotVal>,
+) -> SubtreeSummary {
+    build_slot_bucket_summary_ref(scope_key, prefix, root_hash, &leaves)
+}
+
+fn build_slot_bucket_summary_ref(
+    scope_key: [u8; 32],
+    prefix: PrefixNibbles,
+    root_hash: H256,
+    leaves: &BTreeMap<H256, SlotVal>,
+) -> SubtreeSummary {
+    let mut child_mask = 0u16;
+    let depth = prefix.len();
+    if depth < 64 {
+        for k in leaves.keys() {
+            child_mask |= 1u16 << (k.nibble(depth) as u16);
+        }
+    }
+    let vec_leaves: Vec<(H256, LeafVal)> = leaves
+        .iter()
+        .map(|(&k, &sv)| (k, sv.to_leaf_val()))
+        .collect();
     SubtreeSummary {
         scope_key,
         prefix,

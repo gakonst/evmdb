@@ -15,6 +15,7 @@ members = [
     "crates/evmdb-disk",
     "crates/evmdb-trie",
     "crates/evmdb-sim",
+    "crates/evmdb-radix",
     "bin/tempodb-bench",
 ]
 

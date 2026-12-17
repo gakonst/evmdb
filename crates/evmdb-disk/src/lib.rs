@@ -26,8 +26,9 @@ pub use batch_io::{ActiveIoBackend, BatchIoReader, MAX_IO_BATCH_SIZE};
 pub use index::{FingerprintIndex, IndexSlabMeta, MAX_SEGMENT_SLABS, SlabLocation, key_hash};
 pub use l0::{ForkId, ForkOverlayStack, L0_SHARDS, L0Entry, L0Memtable, LookupState};
 pub use slab::{
-    SLAB_HEADER_BYTES, SLAB_MAGIC, SLAB_VERSION, SectorFence, SectorLookup, SlabCursor, SlabMeta,
-    WrittenSlab, lookup_in_sector, open_slab, slab_filename, slab_path, write_slab,
+    BulkSlabWriter, SLAB_HEADER_BYTES, SLAB_MAGIC, SLAB_VERSION, SectorFence, SectorLookup,
+    SlabCursor, SlabEntry, SlabIndexEntry, SlabMeta, WrittenSlab, lookup_in_sector, open_slab,
+    open_slab_trailer_only, slab_filename, slab_path, write_slab,
 };
 pub use store::{
     CheckpointReceipt, CompactionStats, EvmdbDiskStore, FlushHandle, RangeIter, StoreConfig,

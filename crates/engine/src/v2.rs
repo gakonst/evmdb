@@ -1,3 +1,4 @@
+#![allow(clippy::needless_range_loop)]
 //! Unified v2 zero-migration, TIP-ready parallel TempoDB engine.
 //!
 //! Unites 16-shard lock-free hot tables, sharded expiring-nonce validation

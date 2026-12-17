@@ -6,6 +6,7 @@ use tempodb_primitives::{
 use crate::hp::{NibblePath, common_prefix_len, encode_hp};
 
 pub const MAX_LEAF_VAL_LEN: usize = 144;
+const INLINE_VAL_CAP: usize = 34;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum R3State {
@@ -82,33 +83,128 @@ impl LeafVal {
     }
 }
 
+/// Compact 4-byte node reference so `[NodeRef; 16]` fits in one single 64-byte cache line!
+///
+/// Encoding:
+/// - `0` = Empty
+/// - `1..=0x7FFF_FFFF` = Live slab node ID `raw - 1`
+/// - `0x8000_0000..=0xFFFF_FFFF` = Blinded stub ID `raw & 0x7FFF_FFFF` in `blinded_slab`
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct NodeRef(u32);
+
+const BLINDED_TAG: u32 = 0x8000_0000;
+
+impl NodeRef {
+    pub const EMPTY: Self = Self(0);
+
+    #[inline]
+    pub const fn live(id: u32) -> Self {
+        debug_assert!(id < (BLINDED_TAG - 1));
+        Self(id + 1)
+    }
+
+    #[inline]
+    pub const fn blinded(id: u32) -> Self {
+        debug_assert!(id < BLINDED_TAG);
+        Self(id | BLINDED_TAG)
+    }
+
+    #[inline]
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    #[inline]
+    pub const fn as_live(self) -> Option<u32> {
+        if self.0 != 0 && (self.0 & BLINDED_TAG) == 0 {
+            Some(self.0 - 1)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub const fn as_blinded(self) -> Option<u32> {
+        if (self.0 & BLINDED_TAG) != 0 {
+            Some(self.0 & !BLINDED_TAG)
+        } else {
+            None
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum NodeRef {
+struct BlindedStub {
+    /// When `inline_len == 0`, holds the 32-byte Keccak-256 hash.
+    /// When `inline_len > 0`, holds the raw inline RLP bytes in `data[..inline_len]`.
+    data: [u8; 32],
+    inline_len: u8,
+}
+
+impl BlindedStub {
+    #[inline]
+    fn hash(&self) -> H256 {
+        if self.inline_len > 0 {
+            keccak256(&self.data[..self.inline_len as usize])
+        } else {
+            H256(self.data)
+        }
+    }
+}
+
+/// Compact 36-byte stored leaf value: stores <= 34 bytes inline (100% of Ethereum storage
+/// slots!), and spills larger values (e.g. Account RLP tuples) into `R3Shard::val_slab`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoredVal {
     Empty,
-    Live(u32),
-    Blinded {
-        hash: H256,
-        inline_len: u8,
-        inline_bytes: [u8; 32],
-    },
+    Inline { bytes: [u8; INLINE_VAL_CAP], len: u8 },
+    Spilled(u32),
+}
+
+impl StoredVal {
+    #[inline]
+    const fn is_empty(self) -> bool {
+        matches!(self, Self::Empty)
+    }
+}
+
+#[inline]
+fn pack_nibbles(nibbles: &[u8]) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    for (i, &n) in nibbles.iter().enumerate() {
+        if (i & 1) == 0 {
+            out[i >> 1] = (n & 0x0f) << 4;
+        } else {
+            out[i >> 1] |= n & 0x0f;
+        }
+    }
+    out
+}
+
+#[inline]
+fn unpack_nibbles(packed: &[u8; 32], len: usize, out: &mut [u8; 64]) {
+    for (i, dst) in out.iter_mut().enumerate().take(len) {
+        let b = packed[i >> 1];
+        *dst = if (i & 1) == 0 { b >> 4 } else { b & 0x0f };
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
-#[allow(clippy::large_enum_variant)]
 pub enum NodeKind {
     Leaf {
-        tail: [u8; 64],
+        tail: [u8; 32],
         tail_len: u8,
-        val: LeafVal,
+        val: StoredVal,
     },
     Extension {
-        prefix: [u8; 64],
+        prefix: [u8; 32],
         prefix_len: u8,
         child: NodeRef,
     },
     Branch {
-        children: [NodeRef; 16],
-        val: LeafVal,
+        /// Index into `R3Shard::branch_slab` holding the 64-byte `[NodeRef; 16]` child table.
+        children_idx: u32,
+        val: StoredVal,
     },
 }
 
@@ -117,67 +213,69 @@ pub struct TrieNode {
     pub kind: NodeKind,
     pub dirty: bool,
     pub clock_ref: bool,
-    pub last_epoch: Epoch,
-    pub hash: H256,
     pub inline_len: u8,
-    pub inline_bytes: [u8; 32],
+    pub last_epoch: Epoch,
+    /// When `inline_len == 0`, holds the 32-byte Keccak-256 hash.
+    /// When `inline_len > 0`, holds the inline RLP bytes in `hash_or_inline[..inline_len]`.
+    pub hash_or_inline: [u8; 32],
 }
 
 impl TrieNode {
-    fn new_leaf(tail: &[u8], val: LeafVal, epoch: Epoch) -> Self {
-        let mut t = [0u8; 64];
-        t[..tail.len()].copy_from_slice(tail);
+    fn new_leaf(tail: &[u8], val: StoredVal, epoch: Epoch) -> Self {
         Self {
             kind: NodeKind::Leaf {
-                tail: t,
+                tail: pack_nibbles(tail),
                 tail_len: tail.len() as u8,
                 val,
             },
             dirty: true,
             clock_ref: true,
-            last_epoch: epoch,
-            hash: H256::ZERO,
             inline_len: 0,
-            inline_bytes: [0u8; 32],
+            last_epoch: epoch,
+            hash_or_inline: [0u8; 32],
         }
     }
 
     fn new_extension(prefix: &[u8], child: NodeRef, epoch: Epoch) -> Self {
-        let mut p = [0u8; 64];
-        p[..prefix.len()].copy_from_slice(prefix);
         Self {
             kind: NodeKind::Extension {
-                prefix: p,
+                prefix: pack_nibbles(prefix),
                 prefix_len: prefix.len() as u8,
                 child,
             },
             dirty: true,
             clock_ref: true,
-            last_epoch: epoch,
-            hash: H256::ZERO,
             inline_len: 0,
-            inline_bytes: [0u8; 32],
+            last_epoch: epoch,
+            hash_or_inline: [0u8; 32],
         }
     }
 
-    fn new_branch(children: [NodeRef; 16], val: LeafVal, epoch: Epoch) -> Self {
+    fn new_branch(children_idx: u32, val: StoredVal, epoch: Epoch) -> Self {
         Self {
-            kind: NodeKind::Branch { children, val },
+            kind: NodeKind::Branch { children_idx, val },
             dirty: true,
             clock_ref: true,
-            last_epoch: epoch,
-            hash: H256::ZERO,
             inline_len: 0,
-            inline_bytes: [0u8; 32],
+            last_epoch: epoch,
+            hash_or_inline: [0u8; 32],
         }
     }
 
     #[inline]
-    fn as_blinded(&self) -> NodeRef {
-        NodeRef::Blinded {
-            hash: self.hash,
+    fn as_blinded_stub(&self) -> BlindedStub {
+        BlindedStub {
+            data: self.hash_or_inline,
             inline_len: self.inline_len,
-            inline_bytes: self.inline_bytes,
+        }
+    }
+
+    #[inline]
+    fn node_hash(&self) -> H256 {
+        if self.inline_len > 0 {
+            keccak256(&self.hash_or_inline[..self.inline_len as usize])
+        } else {
+            H256(self.hash_or_inline)
         }
     }
 }
@@ -195,11 +293,16 @@ pub struct R3Shard {
     pub nibble: u8,
     state: R3State,
     slab: StaticSlab<TrieNode>,
+    branch_slab: StaticSlab<[NodeRef; 16]>,
+    val_slab: StaticSlab<LeafVal>,
+    blinded_slab: StaticSlab<BlindedStub>,
+    auto_grow: bool,
     root: NodeRef,
     high_watermark: u32,
     low_watermark: u32,
     clock_hand: u32,
-    hash_order: StaticVec<u32>,
+    /// Height-grouped dirty node IDs for strict O(N) bottom-up `keccak256_x8` hashing.
+    height_levels: Vec<Vec<u32>>,
     reveal_scratch: StaticVec<(H256, LeafVal)>,
     pub stats: R3Stats,
     pub canaries: R3Canaries,
@@ -207,22 +310,56 @@ pub struct R3Shard {
 
 impl R3Shard {
     pub fn new(nibble: u8, node_capacity: usize) -> Self {
+        Self::new_with_mode(nibble, node_capacity, false)
+    }
+
+    pub fn new_auto_grow(nibble: u8, initial_node_capacity: usize) -> Self {
+        Self::new_with_mode(nibble, initial_node_capacity.max(16), true)
+    }
+
+    fn new_with_mode(nibble: u8, node_capacity: usize, auto_grow: bool) -> Self {
         assert!(node_capacity >= 16);
         let high = ((node_capacity * 3) / 4).max(8) as u32;
         let low = (node_capacity / 2).max(4) as u32;
+        let branch_cap = if auto_grow {
+            (node_capacity / 3).max(16)
+        } else {
+            (node_capacity / 2).max(16)
+        };
+        let val_cap = if auto_grow { 16 } else { node_capacity };
+        let blinded_cap = if auto_grow { 16 } else { node_capacity };
+        let reveal_init = if auto_grow {
+            256
+        } else {
+            node_capacity.clamp(256, 4096)
+        };
         Self {
             nibble,
             state: R3State::Clean,
             slab: StaticSlab::with_capacity(node_capacity, "r3_trie_slab"),
-            root: NodeRef::Empty,
+            branch_slab: StaticSlab::with_capacity(branch_cap, "r3_branch_slab"),
+            val_slab: StaticSlab::with_capacity(val_cap, "r3_val_slab"),
+            blinded_slab: StaticSlab::with_capacity(blinded_cap, "r3_blinded_slab"),
+            auto_grow,
+            root: NodeRef::EMPTY,
             high_watermark: high,
             low_watermark: low,
             clock_hand: 0,
-            hash_order: StaticVec::with_capacity(node_capacity, "r3_hash_order"),
-            reveal_scratch: StaticVec::with_capacity(node_capacity.max(256), "r3_reveal_scratch"),
+            height_levels: Vec::new(),
+            reveal_scratch: StaticVec::with_capacity(reveal_init, "r3_reveal_scratch"),
             stats: R3Stats::default(),
             canaries: R3Canaries::default(),
         }
+    }
+
+    #[inline]
+    pub fn set_auto_grow(&mut self, enable: bool) {
+        self.auto_grow = enable;
+    }
+
+    #[inline]
+    pub fn auto_grow(&self) -> bool {
+        self.auto_grow
     }
 
     pub fn set_watermarks(&mut self, low: u32, high: u32) {
@@ -242,13 +379,27 @@ impl R3Shard {
     }
 
     #[inline]
+    pub fn live_branches(&self) -> u32 {
+        self.branch_slab.live_count()
+    }
+
+    #[inline]
     pub fn capacity(&self) -> usize {
         self.slab.capacity()
     }
 
+    /// Exact live RAM bytes held by active trie nodes, branch tables, spilled values, and blinded stubs.
+    #[inline]
+    pub fn live_ram_bytes(&self) -> usize {
+        (self.slab.live_count() as usize) * core::mem::size_of::<TrieNode>()
+            + (self.branch_slab.live_count() as usize) * core::mem::size_of::<[NodeRef; 16]>()
+            + (self.val_slab.live_count() as usize) * core::mem::size_of::<LeafVal>()
+            + (self.blinded_slab.live_count() as usize) * core::mem::size_of::<BlindedStub>()
+    }
+
     #[inline]
     pub fn is_empty(&self) -> bool {
-        matches!(self.root, NodeRef::Empty)
+        self.root.is_empty()
     }
 
     #[inline]
@@ -258,9 +409,86 @@ impl R3Shard {
 
     pub fn clear(&mut self) {
         self.slab.clear();
-        self.root = NodeRef::Empty;
+        self.branch_slab.clear();
+        self.val_slab.clear();
+        self.blinded_slab.clear();
+        self.root = NodeRef::EMPTY;
         self.state = R3State::Clean;
         self.clock_hand = 0;
+    }
+
+    #[inline]
+    fn alloc_node(&mut self, node: TrieNode) -> Result<u32> {
+        if self.auto_grow && self.slab.is_full() {
+            let old = self.slab.capacity();
+            let grown = old + (old / 2).max(256);
+            self.slab.grow(grown);
+        }
+        Ok(self.slab.alloc(node)?)
+    }
+
+    #[inline]
+    fn alloc_branch_children(&mut self, children: [NodeRef; 16]) -> Result<u32> {
+        if self.auto_grow && self.branch_slab.is_full() {
+            let old = self.branch_slab.capacity();
+            let grown = old + (old / 2).max(128);
+            self.branch_slab.grow(grown);
+        }
+        Ok(self.branch_slab.alloc(children)?)
+    }
+
+    #[inline]
+    fn store_val(&mut self, lv: LeafVal) -> Result<StoredVal> {
+        if lv.is_empty() {
+            return Ok(StoredVal::Empty);
+        }
+        let s = lv.as_slice();
+        if s.len() <= INLINE_VAL_CAP {
+            let mut bytes = [0u8; INLINE_VAL_CAP];
+            bytes[..s.len()].copy_from_slice(s);
+            return Ok(StoredVal::Inline {
+                bytes,
+                len: s.len() as u8,
+            });
+        }
+        if self.auto_grow && self.val_slab.is_full() {
+            let old = self.val_slab.capacity();
+            let grown = old + (old / 2).max(128);
+            self.val_slab.grow(grown);
+        }
+        let vid = self.val_slab.alloc(lv)?;
+        Ok(StoredVal::Spilled(vid))
+    }
+
+    #[inline]
+    fn free_stored_val(&mut self, sv: StoredVal) {
+        if let StoredVal::Spilled(vid) = sv {
+            let _ = self.val_slab.free(vid);
+        }
+    }
+
+    #[inline]
+    fn read_stored_val<'a>(&'a self, sv: &'a StoredVal) -> Result<&'a [u8]> {
+        match sv {
+            StoredVal::Empty => Ok(&[]),
+            StoredVal::Inline { bytes, len } => Ok(&bytes[..*len as usize]),
+            StoredVal::Spilled(vid) => Ok(self
+                .val_slab
+                .get(*vid)
+                .ok_or(Error::Corrupt("missing spilled leaf value"))?
+                .as_slice()),
+        }
+    }
+
+    #[inline]
+    fn alloc_blinded_stub(&mut self, stub: BlindedStub) -> Result<NodeRef> {
+        if self.blinded_slab.is_full() {
+            let old = self.blinded_slab.capacity();
+            let grown = old + (old / 2).max(128);
+            self.blinded_slab.grow(grown);
+        }
+        let bid = self.blinded_slab.alloc(stub)?;
+        Ok(NodeRef::blinded(bid))
     }
 
     pub fn upsert<P: RevealProvider>(
@@ -309,21 +537,31 @@ impl R3Shard {
         epoch: Epoch,
         reveal: &mut P,
     ) -> Result<NodeRef> {
-        let (expected_hash, expected_inline_len, expected_inline) = match blinded {
-            NodeRef::Blinded {
-                hash,
-                inline_len,
-                inline_bytes,
-            } => (hash, inline_len, inline_bytes),
-            other => return Ok(other),
+        let Some(bid) = blinded.as_blinded() else {
+            return Ok(blinded);
         };
+        let stub = *self
+            .blinded_slab
+            .get(bid)
+            .ok_or(Error::Corrupt("missing blinded stub in slab"))?;
+
         self.state = R3State::RevealingStubs;
-        self.reveal_scratch.clear();
-        reveal.reveal_leaves(prefix, &mut self.reveal_scratch)?;
+        loop {
+            self.reveal_scratch.clear();
+            match reveal.reveal_leaves(prefix, &mut self.reveal_scratch) {
+                Ok(()) => break,
+                Err(e) if is_slab_full(&e) => {
+                    let next_cap = (self.reveal_scratch.capacity() * 2).max(512);
+                    self.reveal_scratch =
+                        StaticVec::with_capacity(next_cap, "r3_reveal_scratch");
+                }
+                Err(e) => return Err(e),
+            }
+        }
         self.stats.stubs_revealed += 1;
 
         let depth = prefix.len();
-        let mut sub_root = NodeRef::Empty;
+        let mut sub_root = NodeRef::EMPTY;
         let count = self.reveal_scratch.len();
         for i in 0..count {
             let (hk, lv) = self.reveal_scratch.as_slice()[i];
@@ -342,24 +580,24 @@ impl R3Shard {
             )?;
         }
 
-        if let NodeRef::Live(id) = sub_root {
+        if let Some(id) = sub_root.as_live() {
             self.hash_subtree_node(id)?;
             if !self.canaries.skip_reveal_hash_check {
                 let node = self
                     .slab
                     .get(id)
                     .ok_or(Error::Corrupt("revealed root missing from slab"))?;
-                let matches = if expected_inline_len > 0 {
-                    node.inline_len == expected_inline_len
-                        && node.inline_bytes[..expected_inline_len as usize]
-                            == expected_inline[..expected_inline_len as usize]
+                let matches = if stub.inline_len > 0 {
+                    node.inline_len == stub.inline_len
+                        && node.hash_or_inline[..stub.inline_len as usize]
+                            == stub.data[..stub.inline_len as usize]
                 } else {
-                    node.hash == expected_hash
+                    node.node_hash().0 == stub.data
                 };
                 if !matches {
                     return Err(Error::RootMismatch {
-                        expected: expected_hash.0,
-                        actual: node.hash.0,
+                        expected: stub.hash().0,
+                        actual: node.node_hash().0,
                     });
                 }
             }
@@ -369,6 +607,7 @@ impl R3Shard {
             ));
         }
 
+        let _ = self.blinded_slab.free(bid);
         self.state = R3State::Ingesting;
         Ok(sub_root)
     }
@@ -384,20 +623,20 @@ impl R3Shard {
         epoch: Epoch,
         reveal: &mut P,
     ) -> Result<NodeRef> {
-        let cur = match node_ref {
-            NodeRef::Empty => {
-                let id = self.slab.alloc(TrieNode::new_leaf(key, val, epoch))?;
-                return Ok(NodeRef::Live(id));
-            }
-            NodeRef::Blinded { .. } => {
-                self.materialize_blinded(node_ref, &prefix_buf[..prefix_len], epoch, reveal)?
-            }
-            NodeRef::Live(id) => NodeRef::Live(id),
+        let cur = if node_ref.is_empty() {
+            let sv = self.store_val(val)?;
+            let id = self.alloc_node(TrieNode::new_leaf(key, sv, epoch))?;
+            return Ok(NodeRef::live(id));
+        } else if node_ref.as_blinded().is_some() {
+            self.materialize_blinded(node_ref, &prefix_buf[..prefix_len], epoch, reveal)?
+        } else {
+            node_ref
         };
 
-        let NodeRef::Live(id) = cur else {
-            let new_id = self.slab.alloc(TrieNode::new_leaf(key, val, epoch))?;
-            return Ok(NodeRef::Live(new_id));
+        let Some(id) = cur.as_live() else {
+            let sv = self.store_val(val)?;
+            let new_id = self.alloc_node(TrieNode::new_leaf(key, sv, epoch))?;
+            return Ok(NodeRef::live(new_id));
         };
 
         let existing = *self
@@ -411,24 +650,29 @@ impl R3Shard {
                 tail_len,
                 val: old_val,
             } => {
-                let old_tail = &tail[..tail_len as usize];
+                let mut old_buf = [0u8; 64];
+                let tlen = tail_len as usize;
+                unpack_nibbles(&tail, tlen, &mut old_buf);
+                let old_tail = &old_buf[..tlen];
                 let cpl = common_prefix_len(old_tail, key);
                 if cpl == old_tail.len() && cpl == key.len() {
+                    let new_sv = self.store_val(val)?;
+                    self.free_stored_val(old_val);
                     if let Some(n) = self.slab.get_mut(id) {
                         n.kind = NodeKind::Leaf {
                             tail,
                             tail_len,
-                            val,
+                            val: new_sv,
                         };
                         n.dirty = true;
                         n.clock_ref = true;
                         n.last_epoch = epoch;
                     }
-                    return Ok(NodeRef::Live(id));
+                    return Ok(NodeRef::live(id));
                 }
 
-                let mut children = [NodeRef::Empty; 16];
-                let mut branch_val = LeafVal::EMPTY;
+                let mut children = [NodeRef::EMPTY; 16];
+                let mut branch_val = StoredVal::Empty;
 
                 if cpl == old_tail.len() {
                     branch_val = old_val;
@@ -438,43 +682,44 @@ impl R3Shard {
                     if let Some(n) = self.slab.get_mut(id) {
                         *n = TrieNode::new_leaf(old_rem, old_val, epoch);
                     }
-                    children[old_nib] = NodeRef::Live(id);
+                    children[old_nib] = NodeRef::live(id);
                 }
 
+                let new_sv = self.store_val(val)?;
                 if cpl == key.len() {
-                    branch_val = val;
+                    branch_val = new_sv;
                 } else {
                     let new_nib = key[cpl] as usize;
                     let new_rem = &key[cpl + 1..];
-                    let new_leaf_id = self.slab.alloc(TrieNode::new_leaf(new_rem, val, epoch))?;
-                    children[new_nib] = NodeRef::Live(new_leaf_id);
+                    let new_leaf_id =
+                        self.alloc_node(TrieNode::new_leaf(new_rem, new_sv, epoch))?;
+                    children[new_nib] = NodeRef::live(new_leaf_id);
                 }
+
+                let b_idx = self.alloc_branch_children(children)?;
 
                 if cpl == old_tail.len() {
                     if let Some(n) = self.slab.get_mut(id) {
-                        *n = TrieNode::new_branch(children, branch_val, epoch);
+                        *n = TrieNode::new_branch(b_idx, branch_val, epoch);
                     }
-                    let branch_ref = NodeRef::Live(id);
+                    let branch_ref = NodeRef::live(id);
                     if cpl > 0 {
-                        let ext_id = self.slab.alloc(TrieNode::new_extension(
+                        let ext_id = self.alloc_node(TrieNode::new_extension(
                             &key[..cpl],
                             branch_ref,
                             epoch,
                         ))?;
-                        return Ok(NodeRef::Live(ext_id));
+                        return Ok(NodeRef::live(ext_id));
                     }
                     return Ok(branch_ref);
                 }
 
-                let branch_id = self
-                    .slab
-                    .alloc(TrieNode::new_branch(children, branch_val, epoch))?;
-                let branch_ref = NodeRef::Live(branch_id);
+                let branch_id = self.alloc_node(TrieNode::new_branch(b_idx, branch_val, epoch))?;
+                let branch_ref = NodeRef::live(branch_id);
                 if cpl > 0 {
                     let ext_id =
-                        self.slab
-                            .alloc(TrieNode::new_extension(&key[..cpl], branch_ref, epoch))?;
-                    Ok(NodeRef::Live(ext_id))
+                        self.alloc_node(TrieNode::new_extension(&key[..cpl], branch_ref, epoch))?;
+                    Ok(NodeRef::live(ext_id))
                 } else {
                     Ok(branch_ref)
                 }
@@ -485,7 +730,10 @@ impl R3Shard {
                 prefix_len: plen,
                 child,
             } => {
-                let ext = &prefix[..plen as usize];
+                let mut ext_buf = [0u8; 64];
+                let elen = plen as usize;
+                unpack_nibbles(&prefix, elen, &mut ext_buf);
+                let ext = &ext_buf[..elen];
                 let cpl = common_prefix_len(ext, key);
                 if cpl == ext.len() {
                     prefix_buf[prefix_len..prefix_len + cpl].copy_from_slice(ext);
@@ -508,66 +756,75 @@ impl R3Shard {
                         n.clock_ref = true;
                         n.last_epoch = epoch;
                     }
-                    return Ok(NodeRef::Live(id));
+                    return Ok(NodeRef::live(id));
                 }
 
-                let mut children = [NodeRef::Empty; 16];
-                let mut branch_val = LeafVal::EMPTY;
+                let mut children = [NodeRef::EMPTY; 16];
+                let mut branch_val = StoredVal::Empty;
 
                 let old_nib = ext[cpl] as usize;
                 let old_rem = &ext[cpl + 1..];
                 if old_rem.is_empty() {
                     children[old_nib] = child;
                 } else {
-                    let rem_ext_id = self
-                        .slab
-                        .alloc(TrieNode::new_extension(old_rem, child, epoch))?;
-                    children[old_nib] = NodeRef::Live(rem_ext_id);
+                    let rem_ext_id =
+                        self.alloc_node(TrieNode::new_extension(old_rem, child, epoch))?;
+                    children[old_nib] = NodeRef::live(rem_ext_id);
                 }
 
+                let new_sv = self.store_val(val)?;
                 if cpl == key.len() {
-                    branch_val = val;
+                    branch_val = new_sv;
                 } else {
                     let new_nib = key[cpl] as usize;
                     let new_leaf_id =
-                        self.slab
-                            .alloc(TrieNode::new_leaf(&key[cpl + 1..], val, epoch))?;
-                    children[new_nib] = NodeRef::Live(new_leaf_id);
+                        self.alloc_node(TrieNode::new_leaf(&key[cpl + 1..], new_sv, epoch))?;
+                    children[new_nib] = NodeRef::live(new_leaf_id);
                 }
+
+                let b_idx = self.alloc_branch_children(children)?;
 
                 if cpl == 0 {
                     if let Some(n) = self.slab.get_mut(id) {
-                        *n = TrieNode::new_branch(children, branch_val, epoch);
+                        *n = TrieNode::new_branch(b_idx, branch_val, epoch);
                     }
-                    Ok(NodeRef::Live(id))
+                    Ok(NodeRef::live(id))
                 } else {
-                    let branch_id = self
-                        .slab
-                        .alloc(TrieNode::new_branch(children, branch_val, epoch))?;
+                    let branch_id =
+                        self.alloc_node(TrieNode::new_branch(b_idx, branch_val, epoch))?;
                     if let Some(n) = self.slab.get_mut(id) {
-                        *n = TrieNode::new_extension(&ext[..cpl], NodeRef::Live(branch_id), epoch);
+                        *n = TrieNode::new_extension(&ext[..cpl], NodeRef::live(branch_id), epoch);
                     }
-                    Ok(NodeRef::Live(id))
+                    Ok(NodeRef::live(id))
                 }
             }
 
             NodeKind::Branch {
-                mut children,
-                val: bval,
+                children_idx,
+                val: old_bval,
             } => {
                 if key.is_empty() {
+                    let new_sv = self.store_val(val)?;
+                    self.free_stored_val(old_bval);
                     if let Some(n) = self.slab.get_mut(id) {
-                        n.kind = NodeKind::Branch { children, val };
+                        n.kind = NodeKind::Branch {
+                            children_idx,
+                            val: new_sv,
+                        };
                         n.dirty = true;
                         n.clock_ref = true;
                         n.last_epoch = epoch;
                     }
-                    return Ok(NodeRef::Live(id));
+                    return Ok(NodeRef::live(id));
                 }
                 let nib = key[0] as usize;
                 prefix_buf[prefix_len] = key[0];
+                let old_child = self
+                    .branch_slab
+                    .get(children_idx)
+                    .ok_or(Error::Corrupt("missing branch children on insert"))?[nib];
                 let new_child = self.insert_at(
-                    children[nib],
+                    old_child,
                     &key[1..],
                     val,
                     prefix_buf,
@@ -575,17 +832,15 @@ impl R3Shard {
                     epoch,
                     reveal,
                 )?;
-                children[nib] = new_child;
+                if let Some(arr) = self.branch_slab.get_mut(children_idx) {
+                    arr[nib] = new_child;
+                }
                 if let Some(n) = self.slab.get_mut(id) {
-                    n.kind = NodeKind::Branch {
-                        children,
-                        val: bval,
-                    };
                     n.dirty = true;
                     n.clock_ref = true;
                     n.last_epoch = epoch;
                 }
-                Ok(NodeRef::Live(id))
+                Ok(NodeRef::live(id))
             }
         }
     }
@@ -599,15 +854,15 @@ impl R3Shard {
         epoch: Epoch,
         reveal: &mut P,
     ) -> Result<NodeRef> {
-        let cur = match node_ref {
-            NodeRef::Empty => return Ok(NodeRef::Empty),
-            NodeRef::Blinded { .. } => {
-                self.materialize_blinded(node_ref, &prefix_buf[..prefix_len], epoch, reveal)?
-            }
-            NodeRef::Live(id) => NodeRef::Live(id),
+        let cur = if node_ref.is_empty() {
+            return Ok(NodeRef::EMPTY);
+        } else if node_ref.as_blinded().is_some() {
+            self.materialize_blinded(node_ref, &prefix_buf[..prefix_len], epoch, reveal)?
+        } else {
+            node_ref
         };
-        let NodeRef::Live(id) = cur else {
-            return Ok(NodeRef::Empty);
+        let Some(id) = cur.as_live() else {
+            return Ok(NodeRef::EMPTY);
         };
         let existing = *self
             .slab
@@ -615,12 +870,20 @@ impl R3Shard {
             .ok_or(Error::Corrupt("dangling trie node ref on delete"))?;
 
         match existing.kind {
-            NodeKind::Leaf { tail, tail_len, .. } => {
-                if &tail[..tail_len as usize] == key {
+            NodeKind::Leaf {
+                tail,
+                tail_len,
+                val,
+            } => {
+                let mut tbuf = [0u8; 64];
+                let tlen = tail_len as usize;
+                unpack_nibbles(&tail, tlen, &mut tbuf);
+                if &tbuf[..tlen] == key {
+                    self.free_stored_val(val);
                     let _ = self.slab.free(id);
-                    Ok(NodeRef::Empty)
+                    Ok(NodeRef::EMPTY)
                 } else {
-                    Ok(NodeRef::Live(id))
+                    Ok(NodeRef::live(id))
                 }
             }
             NodeKind::Extension {
@@ -628,9 +891,12 @@ impl R3Shard {
                 prefix_len: plen,
                 child,
             } => {
-                let ext = &prefix[..plen as usize];
+                let mut ext_buf = [0u8; 64];
+                let elen = plen as usize;
+                unpack_nibbles(&prefix, elen, &mut ext_buf);
+                let ext = &ext_buf[..elen];
                 if key.len() < ext.len() || &key[..ext.len()] != ext {
-                    return Ok(NodeRef::Live(id));
+                    return Ok(NodeRef::live(id));
                 }
                 prefix_buf[prefix_len..prefix_len + ext.len()].copy_from_slice(ext);
                 let new_child = self.delete_at(
@@ -641,135 +907,152 @@ impl R3Shard {
                     epoch,
                     reveal,
                 )?;
-                match new_child {
-                    NodeRef::Empty => {
-                        let _ = self.slab.free(id);
-                        Ok(NodeRef::Empty)
-                    }
-                    NodeRef::Live(cid) => {
-                        let cnode = *self
-                            .slab
-                            .get(cid)
-                            .ok_or(Error::Corrupt("missing extension child"))?;
-                        match cnode.kind {
-                            NodeKind::Leaf {
-                                tail,
-                                tail_len,
-                                val,
-                            } => {
-                                let mut combined = [0u8; 64];
-                                combined[..ext.len()].copy_from_slice(ext);
-                                combined[ext.len()..ext.len() + tail_len as usize]
-                                    .copy_from_slice(&tail[..tail_len as usize]);
-                                let _ = self.slab.free(cid);
-                                if let Some(n) = self.slab.get_mut(id) {
-                                    *n = TrieNode::new_leaf(
-                                        &combined[..ext.len() + tail_len as usize],
-                                        val,
-                                        epoch,
-                                    );
-                                }
-                                Ok(NodeRef::Live(id))
+                if new_child.is_empty() {
+                    let _ = self.slab.free(id);
+                    return Ok(NodeRef::EMPTY);
+                }
+                if let Some(cid) = new_child.as_live() {
+                    let cnode = *self
+                        .slab
+                        .get(cid)
+                        .ok_or(Error::Corrupt("missing extension child"))?;
+                    match cnode.kind {
+                        NodeKind::Leaf {
+                            tail,
+                            tail_len,
+                            val,
+                        } => {
+                            let mut combined = [0u8; 64];
+                            combined[..ext.len()].copy_from_slice(ext);
+                            let mut cbuf = [0u8; 64];
+                            let clen = tail_len as usize;
+                            unpack_nibbles(&tail, clen, &mut cbuf);
+                            combined[ext.len()..ext.len() + clen].copy_from_slice(&cbuf[..clen]);
+                            let _ = self.slab.free(cid);
+                            if let Some(n) = self.slab.get_mut(id) {
+                                *n = TrieNode::new_leaf(&combined[..ext.len() + clen], val, epoch);
                             }
-                            NodeKind::Extension {
-                                prefix: cp,
-                                prefix_len: cplen,
-                                child: grand,
-                            } => {
-                                let mut combined = [0u8; 64];
-                                combined[..ext.len()].copy_from_slice(ext);
-                                combined[ext.len()..ext.len() + cplen as usize]
-                                    .copy_from_slice(&cp[..cplen as usize]);
-                                let _ = self.slab.free(cid);
-                                if let Some(n) = self.slab.get_mut(id) {
-                                    *n = TrieNode::new_extension(
-                                        &combined[..ext.len() + cplen as usize],
-                                        grand,
-                                        epoch,
-                                    );
-                                }
-                                Ok(NodeRef::Live(id))
+                            Ok(NodeRef::live(id))
+                        }
+                        NodeKind::Extension {
+                            prefix: cp,
+                            prefix_len: cplen,
+                            child: grand,
+                        } => {
+                            let mut combined = [0u8; 64];
+                            combined[..ext.len()].copy_from_slice(ext);
+                            let mut cbuf = [0u8; 64];
+                            let clen = cplen as usize;
+                            unpack_nibbles(&cp, clen, &mut cbuf);
+                            combined[ext.len()..ext.len() + clen].copy_from_slice(&cbuf[..clen]);
+                            let _ = self.slab.free(cid);
+                            if let Some(n) = self.slab.get_mut(id) {
+                                *n = TrieNode::new_extension(
+                                    &combined[..ext.len() + clen],
+                                    grand,
+                                    epoch,
+                                );
                             }
-                            NodeKind::Branch { .. } => {
-                                if let Some(n) = self.slab.get_mut(id) {
-                                    n.kind = NodeKind::Extension {
-                                        prefix,
-                                        prefix_len: plen,
-                                        child: NodeRef::Live(cid),
-                                    };
-                                    n.dirty = true;
-                                    n.clock_ref = true;
-                                    n.last_epoch = epoch;
-                                }
-                                Ok(NodeRef::Live(id))
+                            Ok(NodeRef::live(id))
+                        }
+                        NodeKind::Branch { .. } => {
+                            if let Some(n) = self.slab.get_mut(id) {
+                                n.kind = NodeKind::Extension {
+                                    prefix,
+                                    prefix_len: plen,
+                                    child: NodeRef::live(cid),
+                                };
+                                n.dirty = true;
+                                n.clock_ref = true;
+                                n.last_epoch = epoch;
                             }
+                            Ok(NodeRef::live(id))
                         }
                     }
-                    NodeRef::Blinded { .. } => {
-                        if let Some(n) = self.slab.get_mut(id) {
-                            n.kind = NodeKind::Extension {
-                                prefix,
-                                prefix_len: plen,
-                                child: new_child,
-                            };
-                            n.dirty = true;
-                            n.clock_ref = true;
-                            n.last_epoch = epoch;
-                        }
-                        Ok(NodeRef::Live(id))
+                } else {
+                    if let Some(n) = self.slab.get_mut(id) {
+                        n.kind = NodeKind::Extension {
+                            prefix,
+                            prefix_len: plen,
+                            child: new_child,
+                        };
+                        n.dirty = true;
+                        n.clock_ref = true;
+                        n.last_epoch = epoch;
                     }
+                    Ok(NodeRef::live(id))
                 }
             }
             NodeKind::Branch {
-                mut children,
+                children_idx,
                 mut val,
             } => {
                 if key.is_empty() {
-                    val = LeafVal::EMPTY;
+                    self.free_stored_val(val);
+                    val = StoredVal::Empty;
                 } else {
                     let nib = key[0] as usize;
                     prefix_buf[prefix_len] = key[0];
-                    children[nib] = self.delete_at(
-                        children[nib],
+                    let old_child = self
+                        .branch_slab
+                        .get(children_idx)
+                        .ok_or(Error::Corrupt("missing branch children on delete"))?[nib];
+                    let updated_child = self.delete_at(
+                        old_child,
                         &key[1..],
                         prefix_buf,
                         prefix_len + 1,
                         epoch,
                         reveal,
                     )?;
+                    if let Some(arr) = self.branch_slab.get_mut(children_idx) {
+                        arr[nib] = updated_child;
+                    }
                 }
 
                 let mut live_children = 0usize;
                 let mut only_nib = 0usize;
-                for (i, c) in children.iter().enumerate() {
-                    if !matches!(c, NodeRef::Empty) {
-                        live_children += 1;
-                        only_nib = i;
+                let mut only_child = NodeRef::EMPTY;
+                {
+                    let arr = self
+                        .branch_slab
+                        .get(children_idx)
+                        .ok_or(Error::Corrupt("missing branch children after delete"))?;
+                    for (i, &c) in arr.iter().enumerate() {
+                        if !c.is_empty() {
+                            live_children += 1;
+                            only_nib = i;
+                            only_child = c;
+                        }
                     }
                 }
 
                 if live_children == 0 && val.is_empty() {
+                    let _ = self.branch_slab.free(children_idx);
                     let _ = self.slab.free(id);
-                    return Ok(NodeRef::Empty);
+                    return Ok(NodeRef::EMPTY);
                 }
                 if live_children == 0 && !val.is_empty() {
+                    let _ = self.branch_slab.free(children_idx);
                     if let Some(n) = self.slab.get_mut(id) {
                         *n = TrieNode::new_leaf(&[], val, epoch);
                     }
-                    return Ok(NodeRef::Live(id));
+                    return Ok(NodeRef::live(id));
                 }
                 if live_children == 1 && val.is_empty() {
                     prefix_buf[prefix_len] = only_nib as u8;
-                    let sole = match children[only_nib] {
-                        NodeRef::Blinded { .. } => self.materialize_blinded(
-                            children[only_nib],
+                    let sole = if only_child.as_blinded().is_some() {
+                        self.materialize_blinded(
+                            only_child,
                             &prefix_buf[..prefix_len + 1],
                             epoch,
                             reveal,
-                        )?,
-                        other => other,
+                        )?
+                    } else {
+                        only_child
                     };
-                    if let NodeRef::Live(cid) = sole {
+                    if let Some(cid) = sole.as_live() {
+                        let _ = self.branch_slab.free(children_idx);
                         let cnode = *self
                             .slab
                             .get(cid)
@@ -782,17 +1065,15 @@ impl R3Shard {
                             } => {
                                 let mut combined = [0u8; 64];
                                 combined[0] = only_nib as u8;
-                                combined[1..1 + tail_len as usize]
-                                    .copy_from_slice(&tail[..tail_len as usize]);
+                                let mut cbuf = [0u8; 64];
+                                let clen = tail_len as usize;
+                                unpack_nibbles(&tail, clen, &mut cbuf);
+                                combined[1..1 + clen].copy_from_slice(&cbuf[..clen]);
                                 let _ = self.slab.free(cid);
                                 if let Some(n) = self.slab.get_mut(id) {
-                                    *n = TrieNode::new_leaf(
-                                        &combined[..1 + tail_len as usize],
-                                        lv,
-                                        epoch,
-                                    );
+                                    *n = TrieNode::new_leaf(&combined[..1 + clen], lv, epoch);
                                 }
-                                return Ok(NodeRef::Live(id));
+                                return Ok(NodeRef::live(id));
                             }
                             NodeKind::Extension {
                                 prefix: cp,
@@ -801,39 +1082,43 @@ impl R3Shard {
                             } => {
                                 let mut combined = [0u8; 64];
                                 combined[0] = only_nib as u8;
-                                combined[1..1 + cplen as usize]
-                                    .copy_from_slice(&cp[..cplen as usize]);
+                                let mut cbuf = [0u8; 64];
+                                let clen = cplen as usize;
+                                unpack_nibbles(&cp, clen, &mut cbuf);
+                                combined[1..1 + clen].copy_from_slice(&cbuf[..clen]);
                                 let _ = self.slab.free(cid);
                                 if let Some(n) = self.slab.get_mut(id) {
                                     *n = TrieNode::new_extension(
-                                        &combined[..1 + cplen as usize],
+                                        &combined[..1 + clen],
                                         grand,
                                         epoch,
                                     );
                                 }
-                                return Ok(NodeRef::Live(id));
+                                return Ok(NodeRef::live(id));
                             }
                             NodeKind::Branch { .. } => {
                                 if let Some(n) = self.slab.get_mut(id) {
                                     *n = TrieNode::new_extension(
                                         &[only_nib as u8],
-                                        NodeRef::Live(cid),
+                                        NodeRef::live(cid),
                                         epoch,
                                     );
                                 }
-                                return Ok(NodeRef::Live(id));
+                                return Ok(NodeRef::live(id));
                             }
                         }
+                    } else if let Some(arr) = self.branch_slab.get_mut(children_idx) {
+                        arr[only_nib] = sole;
                     }
                 }
 
                 if let Some(n) = self.slab.get_mut(id) {
-                    n.kind = NodeKind::Branch { children, val };
+                    n.kind = NodeKind::Branch { children_idx, val };
                     n.dirty = true;
                     n.clock_ref = true;
                     n.last_epoch = epoch;
                 }
-                Ok(NodeRef::Live(id))
+                Ok(NodeRef::live(id))
             }
         }
     }
@@ -845,22 +1130,26 @@ impl R3Shard {
             .get(id)
             .ok_or(Error::Corrupt("encode_node_rlp missing node"))?;
 
-        match node.kind {
+        match &node.kind {
             NodeKind::Leaf {
                 tail,
                 tail_len,
                 val,
             } => {
+                let mut tbuf = [0u8; 64];
+                let tlen = *tail_len as usize;
+                unpack_nibbles(tail, tlen, &mut tbuf);
                 let mut hp_buf = [0u8; 33];
                 let hp = encode_hp(
-                    &tail[..tail_len as usize],
+                    &tbuf[..tlen],
                     true,
                     self.canaries.wrong_hp_prefix,
                     &mut hp_buf,
                 );
+                let val_slice = self.read_stored_val(val)?;
                 let mut payload = RlpBuf::<256>::new();
                 payload.encode_bytes(hp);
-                payload.encode_bytes(val.as_slice());
+                payload.encode_bytes(val_slice);
                 out.encode_list_header(payload.len());
                 out.push_raw_slice(payload.as_slice());
             }
@@ -869,28 +1158,35 @@ impl R3Shard {
                 prefix_len,
                 child,
             } => {
+                let mut pbuf = [0u8; 64];
+                let plen = *prefix_len as usize;
+                unpack_nibbles(prefix, plen, &mut pbuf);
                 let mut hp_buf = [0u8; 33];
                 let hp = encode_hp(
-                    &prefix[..prefix_len as usize],
+                    &pbuf[..plen],
                     false,
                     self.canaries.wrong_hp_prefix,
                     &mut hp_buf,
                 );
                 let mut payload = RlpBuf::<640>::new();
                 payload.encode_bytes(hp);
-                self.push_child_ref(child, &mut payload)?;
+                self.push_child_ref(*child, &mut payload)?;
                 out.encode_list_header(payload.len());
                 out.push_raw_slice(payload.as_slice());
             }
-            NodeKind::Branch { children, val } => {
+            NodeKind::Branch { children_idx, val } => {
+                let children = self
+                    .branch_slab
+                    .get(*children_idx)
+                    .ok_or(Error::Corrupt("encode_node_rlp missing branch children"))?;
                 let mut payload = RlpBuf::<640>::new();
-                for c in children {
+                for &c in children {
                     self.push_child_ref(c, &mut payload)?;
                 }
                 if val.is_empty() {
                     payload.push_raw_byte(0x80);
                 } else {
-                    payload.encode_bytes(val.as_slice());
+                    payload.encode_bytes(self.read_stored_val(val)?);
                 }
                 out.encode_list_header(payload.len());
                 out.push_raw_slice(payload.as_slice());
@@ -900,89 +1196,92 @@ impl R3Shard {
     }
 
     fn push_child_ref(&self, child: NodeRef, out: &mut RlpBuf<640>) -> Result<()> {
-        match child {
-            NodeRef::Empty => {
-                out.push_raw_byte(0x80);
+        if child.is_empty() {
+            out.push_raw_byte(0x80);
+        } else if let Some(bid) = child.as_blinded() {
+            let stub = self
+                .blinded_slab
+                .get(bid)
+                .ok_or(Error::Corrupt("blinded child missing during encode"))?;
+            if stub.inline_len > 0 {
+                out.push_raw_slice(&stub.data[..stub.inline_len as usize]);
+            } else {
+                out.encode_bytes(&stub.data);
             }
-            NodeRef::Blinded {
-                hash,
-                inline_len,
-                inline_bytes,
-            } => {
-                if inline_len > 0 {
-                    out.push_raw_slice(&inline_bytes[..inline_len as usize]);
-                } else {
-                    out.encode_bytes(hash.as_bytes());
-                }
-            }
-            NodeRef::Live(cid) => {
-                let cn = self
-                    .slab
-                    .get(cid)
-                    .ok_or(Error::Corrupt("child missing during encode"))?;
-                assert!(!cn.dirty, "child must be hashed before parent");
-                if cn.inline_len > 0 {
-                    out.push_raw_slice(&cn.inline_bytes[..cn.inline_len as usize]);
-                } else {
-                    out.encode_bytes(cn.hash.as_bytes());
-                }
+        } else if let Some(cid) = child.as_live() {
+            let cn = self
+                .slab
+                .get(cid)
+                .ok_or(Error::Corrupt("child missing during encode"))?;
+            assert!(!cn.dirty, "child must be hashed before parent");
+            if cn.inline_len > 0 {
+                out.push_raw_slice(&cn.hash_or_inline[..cn.inline_len as usize]);
+            } else {
+                out.encode_bytes(&cn.hash_or_inline);
             }
         }
         Ok(())
     }
 
-    fn collect_dirty_postorder(&mut self, node_ref: NodeRef) -> Result<()> {
-        let NodeRef::Live(id) = node_ref else {
-            return Ok(());
+    /// Strict O(N) post-order DFS grouping dirty nodes by dirty-subtree height so every
+    /// level `h` has zero intra-level dependencies and can be hashed directly in 8-wide
+    /// AVX-512F `keccak256_x8` chunks without any O(N^2) readiness rescans.
+    fn collect_dirty_by_height(&mut self, node_ref: NodeRef) -> Result<Option<usize>> {
+        let Some(id) = node_ref.as_live() else {
+            return Ok(None);
         };
-        let node = *self
-            .slab
-            .get(id)
-            .ok_or(Error::Corrupt("missing node in collect_dirty"))?;
-        if !node.dirty {
-            return Ok(());
+        let (dirty, kind) = {
+            let node = self
+                .slab
+                .get(id)
+                .ok_or(Error::Corrupt("missing node in collect_dirty"))?;
+            (node.dirty, node.kind)
+        };
+        if !dirty {
+            return Ok(None);
         }
-        match node.kind {
-            NodeKind::Leaf { .. } => {}
-            NodeKind::Extension { child, .. } => {
-                self.collect_dirty_postorder(child)?;
-            }
-            NodeKind::Branch { children, .. } => {
+        let height = match kind {
+            NodeKind::Leaf { .. } => 0,
+            NodeKind::Extension { child, .. } => match self.collect_dirty_by_height(child)? {
+                Some(ch) => ch + 1,
+                None => 0,
+            },
+            NodeKind::Branch { children_idx, .. } => {
+                let children = *self
+                    .branch_slab
+                    .get(children_idx)
+                    .ok_or(Error::Corrupt("missing branch children in collect_dirty"))?;
+                let mut max_ch: Option<usize> = None;
                 for c in children {
-                    self.collect_dirty_postorder(c)?;
+                    if let Some(ch) = self.collect_dirty_by_height(c)? {
+                        max_ch = Some(match max_ch {
+                            Some(cur) => cur.max(ch),
+                            None => ch,
+                        });
+                    }
+                }
+                match max_ch {
+                    Some(h) => h + 1,
+                    None => 0,
                 }
             }
-        }
-        self.hash_order.push(id)?;
-        Ok(())
-    }
-
-    fn is_ready_to_hash(&self, id: u32) -> bool {
-        let Some(n) = self.slab.get(id) else {
-            return false;
         };
-        if !n.dirty {
-            return false;
+        if self.height_levels.len() <= height {
+            self.height_levels.resize_with(height + 1, Vec::new);
         }
-        match n.kind {
-            NodeKind::Leaf { .. } => true,
-            NodeKind::Extension { child, .. } => !self.is_dirty_ref(child),
-            NodeKind::Branch { children, .. } => children.iter().all(|&c| !self.is_dirty_ref(c)),
-        }
-    }
-
-    #[inline]
-    fn is_dirty_ref(&self, r: NodeRef) -> bool {
-        match r {
-            NodeRef::Live(cid) => self.slab.get(cid).is_some_and(|n| n.dirty),
-            _ => false,
-        }
+        self.height_levels[height].push(id);
+        Ok(Some(height))
     }
 
     pub fn hash_subtree_node(&mut self, root_id: u32) -> Result<()> {
         self.state = R3State::HashingBatch;
-        self.hash_order.clear();
-        self.collect_dirty_postorder(NodeRef::Live(root_id))?;
+        for lvl in &mut self.height_levels {
+            lvl.clear();
+        }
+        let Some(max_h) = self.collect_dirty_by_height(NodeRef::live(root_id))? else {
+            self.state = R3State::RootReady;
+            return Ok(());
+        };
 
         let inline_thresh = if self.canaries.inline_threshold_bug {
             33usize
@@ -990,193 +1289,197 @@ impl R3Shard {
             32usize
         };
 
-        let mut remaining = self.hash_order.len();
         let mut rlp_bufs: [RlpBuf<660>; 8] = core::array::from_fn(|_| RlpBuf::new());
         let mut batch_ids = [0u32; 8];
 
-        while remaining > 0 {
-            let mut batch_len = 0usize;
-            let total = self.hash_order.len();
-            for idx in 0..total {
-                let id = self.hash_order.as_slice()[idx];
-                if self.is_ready_to_hash(id) {
-                    batch_ids[batch_len] = id;
-                    batch_len += 1;
-                    if batch_len == 8 {
-                        break;
-                    }
-                }
-            }
-            assert!(batch_len > 0, "dirty trie cycle detected");
+        for h in 0..=max_h {
+            let level_len = self.height_levels[h].len();
+            let mut pos = 0usize;
+            while pos < level_len {
+                let batch_len = (level_len - pos).min(8);
+                batch_ids[..batch_len]
+                    .copy_from_slice(&self.height_levels[h][pos..pos + batch_len]);
+                pos += batch_len;
 
-            for i in 0..batch_len {
-                self.encode_node_rlp(batch_ids[i], &mut rlp_bufs[i])?;
-            }
-
-            if batch_len == 8 {
-                let slices: [&[u8]; 8] = [
-                    rlp_bufs[0].as_slice(),
-                    rlp_bufs[1].as_slice(),
-                    rlp_bufs[2].as_slice(),
-                    rlp_bufs[3].as_slice(),
-                    rlp_bufs[4].as_slice(),
-                    rlp_bufs[5].as_slice(),
-                    rlp_bufs[6].as_slice(),
-                    rlp_bufs[7].as_slice(),
-                ];
-                let hashes = keccak256_x8(slices);
-                self.stats.simd_x8_batches += 1;
-                self.stats.hashes_computed += 8;
-                for i in 0..8 {
-                    let rlp = rlp_bufs[i].as_slice();
-                    if let Some(n) = self.slab.get_mut(batch_ids[i]) {
-                        n.hash = hashes[i];
-                        if rlp.len() < inline_thresh {
-                            n.inline_len = rlp.len() as u8;
-                            n.inline_bytes[..rlp.len()].copy_from_slice(rlp);
-                        } else {
-                            n.inline_len = 0;
-                        }
-                        n.dirty = false;
-                    }
-                }
-            } else {
                 for i in 0..batch_len {
-                    let rlp = rlp_bufs[i].as_slice();
-                    let h = keccak256(rlp);
-                    self.stats.hashes_computed += 1;
-                    if let Some(n) = self.slab.get_mut(batch_ids[i]) {
-                        n.hash = h;
-                        if rlp.len() < inline_thresh {
-                            n.inline_len = rlp.len() as u8;
-                            n.inline_bytes[..rlp.len()].copy_from_slice(rlp);
-                        } else {
-                            n.inline_len = 0;
+                    self.encode_node_rlp(batch_ids[i], &mut rlp_bufs[i])?;
+                }
+
+                if batch_len == 8 {
+                    let slices: [&[u8]; 8] = [
+                        rlp_bufs[0].as_slice(),
+                        rlp_bufs[1].as_slice(),
+                        rlp_bufs[2].as_slice(),
+                        rlp_bufs[3].as_slice(),
+                        rlp_bufs[4].as_slice(),
+                        rlp_bufs[5].as_slice(),
+                        rlp_bufs[6].as_slice(),
+                        rlp_bufs[7].as_slice(),
+                    ];
+                    let hashes = keccak256_x8(slices);
+                    self.stats.simd_x8_batches += 1;
+                    self.stats.hashes_computed += 8;
+                    for i in 0..8 {
+                        let rlp = rlp_bufs[i].as_slice();
+                        if let Some(n) = self.slab.get_mut(batch_ids[i]) {
+                            if rlp.len() < inline_thresh {
+                                n.inline_len = rlp.len() as u8;
+                                n.hash_or_inline[..rlp.len()].copy_from_slice(rlp);
+                            } else {
+                                n.inline_len = 0;
+                                n.hash_or_inline = hashes[i].0;
+                            }
+                            n.dirty = false;
                         }
-                        n.dirty = false;
+                    }
+                } else {
+                    for i in 0..batch_len {
+                        let rlp = rlp_bufs[i].as_slice();
+                        if let Some(n) = self.slab.get_mut(batch_ids[i]) {
+                            if rlp.len() < inline_thresh {
+                                n.inline_len = rlp.len() as u8;
+                                n.hash_or_inline[..rlp.len()].copy_from_slice(rlp);
+                            } else {
+                                let h_val = keccak256(rlp);
+                                self.stats.hashes_computed += 1;
+                                n.inline_len = 0;
+                                n.hash_or_inline = h_val.0;
+                            }
+                            n.dirty = false;
+                        }
                     }
                 }
             }
-            remaining -= batch_len;
         }
         self.state = R3State::RootReady;
         Ok(())
     }
 
     pub fn compute_root(&mut self) -> Result<H256> {
-        match self.root {
-            NodeRef::Empty => {
-                self.state = R3State::RootReady;
-                Ok(EMPTY_ROOT_HASH)
-            }
-            NodeRef::Blinded { hash, .. } => {
-                self.state = R3State::RootReady;
-                Ok(hash)
-            }
-            NodeRef::Live(id) => {
-                self.hash_subtree_node(id)?;
-                let n = self
-                    .slab
-                    .get(id)
-                    .ok_or(Error::Corrupt("missing root after hash"))?;
-                Ok(n.hash)
-            }
+        if self.root.is_empty() {
+            self.state = R3State::RootReady;
+            Ok(EMPTY_ROOT_HASH)
+        } else if let Some(bid) = self.root.as_blinded() {
+            self.state = R3State::RootReady;
+            let stub = self
+                .blinded_slab
+                .get(bid)
+                .ok_or(Error::Corrupt("missing blinded root"))?;
+            Ok(stub.hash())
+        } else if let Some(id) = self.root.as_live() {
+            self.hash_subtree_node(id)?;
+            let n = self
+                .slab
+                .get(id)
+                .ok_or(Error::Corrupt("missing root after hash"))?;
+            Ok(n.node_hash())
+        } else {
+            Ok(EMPTY_ROOT_HASH)
         }
     }
 
     pub fn compute_root_with_leading_nibble(&mut self, nib: u8) -> Result<H256> {
         let _ = self.compute_root()?;
         let r = self.root;
-        match r {
-            NodeRef::Empty => Ok(EMPTY_ROOT_HASH),
-            NodeRef::Live(id) => {
-                let node = *self
-                    .slab
-                    .get(id)
-                    .ok_or(Error::Corrupt("missing single-shard root"))?;
-                let mut out = RlpBuf::<660>::new();
-                match node.kind {
-                    NodeKind::Leaf {
-                        tail,
-                        tail_len,
-                        val,
-                    } => {
-                        let mut combined = [0u8; 64];
-                        combined[0] = nib;
-                        combined[1..1 + tail_len as usize]
-                            .copy_from_slice(&tail[..tail_len as usize]);
-                        let mut hp_buf = [0u8; 33];
-                        let hp = encode_hp(
-                            &combined[..1 + tail_len as usize],
-                            true,
-                            self.canaries.wrong_hp_prefix,
-                            &mut hp_buf,
-                        );
-                        let mut payload = RlpBuf::<256>::new();
-                        payload.encode_bytes(hp);
-                        payload.encode_bytes(val.as_slice());
-                        out.encode_list_header(payload.len());
-                        out.push_raw_slice(payload.as_slice());
-                    }
-                    NodeKind::Extension {
-                        prefix,
-                        prefix_len,
-                        child,
-                    } => {
-                        let mut combined = [0u8; 64];
-                        combined[0] = nib;
-                        combined[1..1 + prefix_len as usize]
-                            .copy_from_slice(&prefix[..prefix_len as usize]);
-                        let mut hp_buf = [0u8; 33];
-                        let hp = encode_hp(
-                            &combined[..1 + prefix_len as usize],
-                            false,
-                            self.canaries.wrong_hp_prefix,
-                            &mut hp_buf,
-                        );
-                        let mut payload = RlpBuf::<640>::new();
-                        payload.encode_bytes(hp);
-                        self.push_child_ref(child, &mut payload)?;
-                        out.encode_list_header(payload.len());
-                        out.push_raw_slice(payload.as_slice());
-                    }
-                    NodeKind::Branch { .. } => {
-                        let mut hp_buf = [0u8; 33];
-                        let hp =
-                            encode_hp(&[nib], false, self.canaries.wrong_hp_prefix, &mut hp_buf);
-                        let mut payload = RlpBuf::<640>::new();
-                        payload.encode_bytes(hp);
-                        self.push_child_ref(NodeRef::Live(id), &mut payload)?;
-                        out.encode_list_header(payload.len());
-                        out.push_raw_slice(payload.as_slice());
-                    }
-                }
-                Ok(keccak256(out.as_slice()))
-            }
-            NodeRef::Blinded {
-                hash,
-                inline_len,
-                inline_bytes,
-            } => {
-                let mut hp_buf = [0u8; 33];
-                let hp = encode_hp(&[nib], false, self.canaries.wrong_hp_prefix, &mut hp_buf);
-                let mut payload = RlpBuf::<640>::new();
-                payload.encode_bytes(hp);
-                if inline_len > 0 {
-                    payload.push_raw_slice(&inline_bytes[..inline_len as usize]);
-                } else {
-                    payload.encode_bytes(hash.as_bytes());
-                }
-                let mut out = RlpBuf::<660>::new();
-                out.encode_list_header(payload.len());
-                out.push_raw_slice(payload.as_slice());
-                Ok(keccak256(out.as_slice()))
-            }
+        if r.is_empty() {
+            return Ok(EMPTY_ROOT_HASH);
         }
+        if let Some(id) = r.as_live() {
+            let node = *self
+                .slab
+                .get(id)
+                .ok_or(Error::Corrupt("missing single-shard root"))?;
+            let mut out = RlpBuf::<660>::new();
+            match node.kind {
+                NodeKind::Leaf {
+                    tail,
+                    tail_len,
+                    val,
+                } => {
+                    let mut combined = [0u8; 64];
+                    combined[0] = nib;
+                    let mut tbuf = [0u8; 64];
+                    let tlen = tail_len as usize;
+                    unpack_nibbles(&tail, tlen, &mut tbuf);
+                    combined[1..1 + tlen].copy_from_slice(&tbuf[..tlen]);
+                    let mut hp_buf = [0u8; 33];
+                    let hp = encode_hp(
+                        &combined[..1 + tlen],
+                        true,
+                        self.canaries.wrong_hp_prefix,
+                        &mut hp_buf,
+                    );
+                    let val_slice = self.read_stored_val(&val)?;
+                    let mut payload = RlpBuf::<256>::new();
+                    payload.encode_bytes(hp);
+                    payload.encode_bytes(val_slice);
+                    out.encode_list_header(payload.len());
+                    out.push_raw_slice(payload.as_slice());
+                }
+                NodeKind::Extension {
+                    prefix,
+                    prefix_len,
+                    child,
+                } => {
+                    let mut combined = [0u8; 64];
+                    combined[0] = nib;
+                    let mut pbuf = [0u8; 64];
+                    let plen = prefix_len as usize;
+                    unpack_nibbles(&prefix, plen, &mut pbuf);
+                    combined[1..1 + plen].copy_from_slice(&pbuf[..plen]);
+                    let mut hp_buf = [0u8; 33];
+                    let hp = encode_hp(
+                        &combined[..1 + plen],
+                        false,
+                        self.canaries.wrong_hp_prefix,
+                        &mut hp_buf,
+                    );
+                    let mut payload = RlpBuf::<640>::new();
+                    payload.encode_bytes(hp);
+                    self.push_child_ref(child, &mut payload)?;
+                    out.encode_list_header(payload.len());
+                    out.push_raw_slice(payload.as_slice());
+                }
+                NodeKind::Branch { .. } => {
+                    let mut hp_buf = [0u8; 33];
+                    let hp = encode_hp(&[nib], false, self.canaries.wrong_hp_prefix, &mut hp_buf);
+                    let mut payload = RlpBuf::<640>::new();
+                    payload.encode_bytes(hp);
+                    self.push_child_ref(NodeRef::live(id), &mut payload)?;
+                    out.encode_list_header(payload.len());
+                    out.push_raw_slice(payload.as_slice());
+                }
+            }
+            return Ok(keccak256(out.as_slice()));
+        }
+        if let Some(bid) = r.as_blinded() {
+            let stub = self
+                .blinded_slab
+                .get(bid)
+                .ok_or(Error::Corrupt("missing blinded single-shard root"))?;
+            let mut hp_buf = [0u8; 33];
+            let hp = encode_hp(&[nib], false, self.canaries.wrong_hp_prefix, &mut hp_buf);
+            let mut payload = RlpBuf::<640>::new();
+            payload.encode_bytes(hp);
+            if stub.inline_len > 0 {
+                payload.push_raw_slice(&stub.data[..stub.inline_len as usize]);
+            } else {
+                payload.encode_bytes(&stub.data);
+            }
+            let mut out = RlpBuf::<660>::new();
+            out.encode_list_header(payload.len());
+            out.push_raw_slice(payload.as_slice());
+            return Ok(keccak256(out.as_slice()));
+        }
+        Ok(EMPTY_ROOT_HASH)
     }
 
     fn free_subtree(&mut self, r: NodeRef) -> u64 {
-        let NodeRef::Live(id) = r else {
+        if let Some(bid) = r.as_blinded() {
+            let _ = self.blinded_slab.free(bid);
+            return 0;
+        }
+        let Some(id) = r.as_live() else {
             return 0;
         };
         let Some(n) = self.slab.free(id) else {
@@ -1184,13 +1487,18 @@ impl R3Shard {
         };
         let mut freed = 1u64;
         match n.kind {
-            NodeKind::Leaf { .. } => {}
+            NodeKind::Leaf { val, .. } => {
+                self.free_stored_val(val);
+            }
             NodeKind::Extension { child, .. } => {
                 freed += self.free_subtree(child);
             }
-            NodeKind::Branch { children, .. } => {
-                for c in children {
-                    freed += self.free_subtree(c);
+            NodeKind::Branch { children_idx, val } => {
+                self.free_stored_val(val);
+                if let Some(children) = self.branch_slab.free(children_idx) {
+                    for c in children {
+                        freed += self.free_subtree(c);
+                    }
                 }
             }
         }
@@ -1198,7 +1506,7 @@ impl R3Shard {
     }
 
     fn can_evict_subtree(&self, r: NodeRef, min_reader_epoch: Epoch) -> bool {
-        let NodeRef::Live(id) = r else {
+        let Some(id) = r.as_live() else {
             return false;
         };
         let Some(n) = self.slab.get(id) else {
@@ -1212,14 +1520,25 @@ impl R3Shard {
         }
         match n.kind {
             NodeKind::Leaf { .. } => true,
-            NodeKind::Extension { child, .. } => match child {
-                NodeRef::Live(_) => self.can_evict_subtree(child, min_reader_epoch),
-                _ => true,
-            },
-            NodeKind::Branch { children, .. } => children.iter().all(|&c| match c {
-                NodeRef::Live(_) => self.can_evict_subtree(c, min_reader_epoch),
-                _ => true,
-            }),
+            NodeKind::Extension { child, .. } => {
+                if child.as_live().is_some() {
+                    self.can_evict_subtree(child, min_reader_epoch)
+                } else {
+                    true
+                }
+            }
+            NodeKind::Branch { children_idx, .. } => {
+                let Some(children) = self.branch_slab.get(children_idx) else {
+                    return false;
+                };
+                children.iter().all(|&c| {
+                    if c.as_live().is_some() {
+                        self.can_evict_subtree(c, min_reader_epoch)
+                    } else {
+                        true
+                    }
+                })
+            }
         }
     }
 
@@ -1230,6 +1549,13 @@ impl R3Shard {
         }
         self.state = R3State::EvictingClock;
         let cap = self.slab.capacity() as u32;
+        if cap == 0 {
+            self.state = R3State::Clean;
+            return 0;
+        }
+        if self.clock_hand >= cap {
+            self.clock_hand = 0;
+        }
         let mut total_freed = 0u64;
 
         for _ in 0..(cap * 2) {
@@ -1247,10 +1573,13 @@ impl R3Shard {
             }
 
             match parent.kind {
-                NodeKind::Branch { mut children, val } => {
+                NodeKind::Branch { children_idx, .. } => {
+                    let Some(mut children) = self.branch_slab.get(children_idx).copied() else {
+                        continue;
+                    };
                     let mut changed = false;
                     for c in &mut children {
-                        if let NodeRef::Live(cid) = *c {
+                        if let Some(cid) = c.as_live() {
                             if self.slab.live_count() <= self.low_watermark {
                                 break;
                             }
@@ -1262,18 +1591,19 @@ impl R3Shard {
                             }
                             if self.can_evict_subtree(*c, min_reader_epoch)
                                 && let Some(cn) = self.slab.get(cid).copied()
+                                && let Ok(blinded_ref) =
+                                    self.alloc_blinded_stub(cn.as_blinded_stub())
                             {
-                                let blinded = cn.as_blinded();
                                 let freed = self.free_subtree(*c);
-                                *c = blinded;
+                                *c = blinded_ref;
                                 total_freed += freed;
                                 self.stats.nodes_reblinded += freed;
                                 changed = true;
                             }
                         }
                     }
-                    if changed && let Some(p) = self.slab.get_mut(pid) {
-                        p.kind = NodeKind::Branch { children, val };
+                    if changed && let Some(arr) = self.branch_slab.get_mut(children_idx) {
+                        *arr = children;
                     }
                 }
                 NodeKind::Extension {
@@ -1281,7 +1611,7 @@ impl R3Shard {
                     prefix_len,
                     child,
                 } => {
-                    if let NodeRef::Live(cid) = child {
+                    if let Some(cid) = child.as_live() {
                         if let Some(cn) = self.slab.get_mut(cid)
                             && cn.clock_ref
                         {
@@ -1290,8 +1620,9 @@ impl R3Shard {
                         }
                         if self.can_evict_subtree(child, min_reader_epoch)
                             && let Some(cn) = self.slab.get(cid).copied()
+                            && let Ok(blinded_ref) =
+                                self.alloc_blinded_stub(cn.as_blinded_stub())
                         {
-                            let blinded = cn.as_blinded();
                             let freed = self.free_subtree(child);
                             total_freed += freed;
                             self.stats.nodes_reblinded += freed;
@@ -1299,7 +1630,7 @@ impl R3Shard {
                                 p.kind = NodeKind::Extension {
                                     prefix,
                                     prefix_len,
-                                    child: blinded,
+                                    child: blinded_ref,
                                 };
                             }
                         }
@@ -1314,8 +1645,11 @@ impl R3Shard {
 
     pub fn check_invariants(&self) {
         assert!((self.slab.live_count() as usize) <= self.slab.capacity());
+        assert!((self.branch_slab.live_count() as usize) <= self.branch_slab.capacity());
+        assert!(self.branch_slab.live_count() <= self.slab.live_count());
+        assert!(self.val_slab.live_count() <= self.slab.live_count());
         if (self.state == R3State::Clean || self.state == R3State::RootReady)
-            && let NodeRef::Live(id) = self.root
+            && let Some(id) = self.root.as_live()
         {
             let n = self.slab.get(id);
             assert!(n.is_some());
@@ -1347,6 +1681,28 @@ impl ParallelR3 {
         }
     }
 
+    pub fn new_auto_grow(initial_nodes_per_shard: usize) -> Self {
+        let cap = initial_nodes_per_shard.max(16);
+        let mut shards = Vec::with_capacity(16);
+        for nib in 0u8..16 {
+            shards.push(R3Shard::new_auto_grow(nib, cap));
+        }
+        Self {
+            shards: shards.into_boxed_slice(),
+            canaries: R3Canaries::default(),
+        }
+    }
+
+    #[inline]
+    pub fn shards(&self) -> &[R3Shard] {
+        &self.shards
+    }
+
+    #[inline]
+    pub fn shards_mut(&mut self) -> &mut [R3Shard] {
+        &mut self.shards
+    }
+
     pub fn set_canaries(&mut self, c: R3Canaries) {
         self.canaries = c;
         for s in &mut self.shards {
@@ -1368,6 +1724,10 @@ impl ParallelR3 {
 
     pub fn total_live_nodes(&self) -> u64 {
         self.shards.iter().map(|s| s.live_nodes() as u64).sum()
+    }
+
+    pub fn live_ram_bytes(&self) -> usize {
+        self.shards.iter().map(R3Shard::live_ram_bytes).sum()
     }
 
     pub fn total_stats(&self) -> R3Stats {
@@ -1648,32 +2008,51 @@ impl ParallelR3 {
         self.combine_shard_roots()
     }
 
+    /// Combine already-computed shard roots into the final 16-way MPT root hash.
+    /// Handles 0, 1, and >= 2 non-empty shards identically to `compute_root_with_pool`.
+    pub fn finalize_root_after_shards(&mut self) -> Result<H256> {
+        let mut non_empty = 0usize;
+        let mut sole_nib = 0usize;
+        for (i, s) in self.shards.iter().enumerate() {
+            if !s.is_empty() {
+                non_empty += 1;
+                sole_nib = i;
+            }
+        }
+        if non_empty == 0 {
+            return Ok(EMPTY_ROOT_HASH);
+        }
+        if non_empty == 1 {
+            return self.shards[sole_nib].compute_root_with_leading_nibble(sole_nib as u8);
+        }
+        self.combine_shard_roots()
+    }
+
     fn combine_shard_roots(&self) -> Result<H256> {
         let mut payload = RlpBuf::<640>::new();
         for s in &self.shards {
-            match s.root_ref() {
-                NodeRef::Empty => payload.push_raw_byte(0x80),
-                NodeRef::Blinded {
-                    hash,
-                    inline_len,
-                    inline_bytes,
-                } => {
-                    if inline_len > 0 {
-                        payload.push_raw_slice(&inline_bytes[..inline_len as usize]);
-                    } else {
-                        payload.encode_bytes(hash.as_bytes());
-                    }
+            let r = s.root_ref();
+            if r.is_empty() {
+                payload.push_raw_byte(0x80);
+            } else if let Some(bid) = r.as_blinded() {
+                let stub = s
+                    .blinded_slab
+                    .get(bid)
+                    .ok_or(Error::Corrupt("blinded shard root missing during top branch"))?;
+                if stub.inline_len > 0 {
+                    payload.push_raw_slice(&stub.data[..stub.inline_len as usize]);
+                } else {
+                    payload.encode_bytes(&stub.data);
                 }
-                NodeRef::Live(id) => {
-                    let n = s
-                        .slab
-                        .get(id)
-                        .ok_or(Error::Corrupt("shard root missing during top branch"))?;
-                    if n.inline_len > 0 {
-                        payload.push_raw_slice(&n.inline_bytes[..n.inline_len as usize]);
-                    } else {
-                        payload.encode_bytes(n.hash.as_bytes());
-                    }
+            } else if let Some(id) = r.as_live() {
+                let n = s
+                    .slab
+                    .get(id)
+                    .ok_or(Error::Corrupt("shard root missing during top branch"))?;
+                if n.inline_len > 0 {
+                    payload.push_raw_slice(&n.hash_or_inline[..n.inline_len as usize]);
+                } else {
+                    payload.encode_bytes(&n.hash_or_inline);
                 }
             }
         }

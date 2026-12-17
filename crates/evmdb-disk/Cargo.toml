@@ -10,4 +10,3 @@ workspace = true
 [dependencies]
 tempodb-primitives = { path = "../primitives" }
 tempodb-io = { path = "../io" }
-tempodb-pages = { path = "../pages" }

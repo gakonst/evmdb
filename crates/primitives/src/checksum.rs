@@ -55,15 +55,13 @@ fn crc32c_sw(init: u32, data: &[u8]) -> u32 {
 unsafe fn crc32c_sse42(init: u32, data: &[u8]) -> u32 {
     use core::arch::x86_64::{_mm_crc32_u8, _mm_crc32_u64};
     let mut crc = (!init) as u64;
-    let mut chunks = data.chunks_exact(8);
-    for chunk in &mut chunks {
-        let v = u64::from_le_bytes([
-            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
-        ]);
+    let (chunks, rem) = data.as_chunks::<8>();
+    for chunk in chunks {
+        let v = u64::from_le_bytes(*chunk);
         crc = _mm_crc32_u64(crc, v);
     }
     let mut crc32 = crc as u32;
-    for &b in chunks.remainder() {
+    for &b in rem {
         crc32 = _mm_crc32_u8(crc32, b);
     }
     !crc32
@@ -82,14 +80,11 @@ pub const fn mix64(mut x: u64) -> u64 {
 #[inline]
 pub fn fast_hash64(seed: u64, bytes: &[u8]) -> u64 {
     let mut h = seed ^ (bytes.len() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-    let mut chunks = bytes.chunks_exact(8);
-    for chunk in &mut chunks {
-        let w = u64::from_le_bytes([
-            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
-        ]);
+    let (chunks, rem) = bytes.as_chunks::<8>();
+    for chunk in chunks {
+        let w = u64::from_le_bytes(*chunk);
         h = mix64(h ^ w);
     }
-    let rem = chunks.remainder();
     if !rem.is_empty() {
         let mut tail = 0u64;
         for (i, &b) in rem.iter().enumerate() {

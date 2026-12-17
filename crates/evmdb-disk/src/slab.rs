@@ -16,7 +16,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use tempodb_primitives::{Error, PAGE_SIZE, Result, SECTOR_SIZE, crc32c};
+use tempodb_primitives::{Error, PAGE_SIZE, Result, SECTOR_SIZE, crc32c, crc32c_update};
 
 pub const SLAB_MAGIC: [u8; 8] = *b"EVMDSLB1";
 pub const SLAB_TRAILER_MAGIC: [u8; 8] = *b"EVMDTRL1";
@@ -135,6 +135,385 @@ pub enum SectorLookup {
     },
 }
 
+/// Streaming writer for immutable 512 B sector-aligned CRC32C data slabs.
+///
+/// Writes sorted `(table_id, key, Option<value>)` entries directly to disk with a
+/// large sequential `BufWriter` and streaming trailer CRC32C (no full-slab or
+/// full-trailer DRAM copies), eliminating L0 buffering and RAM cliffs during
+/// multi-GB snapshot bulk-ingest and L1->L2 compaction.
+///
+/// If dropped before `finish()`, any partially written temporary file is removed.
+#[derive(Debug)]
+pub struct BulkSlabWriter {
+    dir: PathBuf,
+    slab_id: u64,
+    level: u8,
+    checkpoint_block: u64,
+    tmp_path: PathBuf,
+    final_path: PathBuf,
+    writer: Option<BufWriter<File>>,
+    index_entries: Vec<SlabIndexEntry>,
+    fences: Vec<SectorFence>,
+    last_fence_sector: Option<u32>,
+    cur_sector: [u8; SECTOR_SIZE],
+    cur_pos: usize,
+    cur_count: u16,
+    data_sectors: u32,
+    entry_count: u64,
+    has_prev: bool,
+    prev_table: u8,
+    prev_key: Vec<u8>,
+}
+
+impl BulkSlabWriter {
+    /// Default sequential write buffer for bulk L2 ingest (4 MiB).
+    const BULK_BUF_BYTES: usize = 4 * 1024 * 1024;
+    /// Default sequential write buffer for incremental L1 flushes (256 KiB).
+    const FLUSH_BUF_BYTES: usize = 256 * 1024;
+
+    /// Create a new streaming slab writer for `slab_id` at `level` inside `dir`.
+    pub fn create(
+        dir: &Path,
+        slab_id: u64,
+        level: u8,
+        checkpoint_block: u64,
+    ) -> Result<Self> {
+        Self::create_with_options(dir, slab_id, level, checkpoint_block, 0, Self::BULK_BUF_BYTES)
+    }
+
+    /// Create a new streaming slab writer pre-reserving index capacity for `expected_entries`.
+    pub fn create_with_capacity(
+        dir: &Path,
+        slab_id: u64,
+        level: u8,
+        checkpoint_block: u64,
+        expected_entries: usize,
+    ) -> Result<Self> {
+        Self::create_with_options(
+            dir,
+            slab_id,
+            level,
+            checkpoint_block,
+            expected_entries,
+            Self::BULK_BUF_BYTES,
+        )
+    }
+
+    fn create_with_options(
+        dir: &Path,
+        slab_id: u64,
+        level: u8,
+        checkpoint_block: u64,
+        expected_entries: usize,
+        buf_bytes: usize,
+    ) -> Result<Self> {
+        let final_path = slab_path(dir, slab_id);
+        let tmp_path = dir.join(format!("slab_{slab_id:016x}.slab.tmp"));
+
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&tmp_path)
+            .map_err(|e| Error::Io {
+                errno: e.raw_os_error().unwrap_or(5),
+                context: "create temp slab file",
+            })?;
+
+        let mut writer = BufWriter::with_capacity(buf_bytes, file);
+        // Reserve 4 KiB header page at offset 0 (filled in once data & trailer are written).
+        let zero_header = [0u8; SLAB_HEADER_BYTES];
+        writer.write_all(&zero_header).map_err(|e| Error::Io {
+            errno: e.raw_os_error().unwrap_or(5),
+            context: "write slab placeholder header",
+        })?;
+
+        Ok(Self {
+            dir: dir.to_path_buf(),
+            slab_id,
+            level,
+            checkpoint_block,
+            tmp_path,
+            final_path,
+            writer: Some(writer),
+            index_entries: Vec::with_capacity(expected_entries),
+            fences: Vec::new(),
+            last_fence_sector: None,
+            cur_sector: [0u8; SECTOR_SIZE],
+            cur_pos: SECTOR_HEADER_BYTES,
+            cur_count: 0,
+            data_sectors: 0,
+            entry_count: 0,
+            has_prev: false,
+            prev_table: 0,
+            prev_key: Vec::new(),
+        })
+    }
+
+    #[inline]
+    pub fn entry_count(&self) -> u64 {
+        self.entry_count
+    }
+
+    #[inline]
+    pub fn data_sectors(&self) -> u32 {
+        self.data_sectors
+    }
+
+    /// Append the next strictly sorted `(table_id, key, Option<value>)` entry with zero
+    /// per-entry key/value heap allocations.
+    pub fn push(&mut self, table_id: u8, key: &[u8], value: Option<&[u8]>) -> Result<()> {
+        if key.len() > u16::MAX as usize {
+            return Err(Error::InvalidInput("slab key exceeds u16::MAX bytes"));
+        }
+        if self.has_prev {
+            let ord = self
+                .prev_table
+                .cmp(&table_id)
+                .then_with(|| self.prev_key.as_slice().cmp(key));
+            if ord != core::cmp::Ordering::Less {
+                return Err(Error::InvalidInput(
+                    "slab entries must be strictly sorted by (table_id, key)",
+                ));
+            }
+        }
+
+        let val_slice = value.unwrap_or(&[]);
+        if val_slice.len() > (u32::MAX as usize - ENTRY_HEADER_BYTES - key.len()) {
+            return Err(Error::InvalidInput("slab value exceeds max length"));
+        }
+        let encoded_len = ENTRY_HEADER_BYTES + key.len() + val_slice.len();
+        let flags = if value.is_none() {
+            ENTRY_FLAG_TOMBSTONE
+        } else {
+            0
+        };
+        let hash = key_hash(table_id, key);
+
+        if encoded_len <= MAX_PACKED_ENTRY_BYTES {
+            if self.cur_count > 0 && self.cur_pos + encoded_len > SECTOR_SIZE {
+                self.flush_packed_sector()?;
+            }
+            let sector_idx = self.data_sectors;
+            if self.cur_count == 0
+                && self
+                    .last_fence_sector
+                    .is_none_or(|prev| sector_idx - prev >= FENCE_STRIDE_SECTORS)
+            {
+                self.fences.push(SectorFence {
+                    sector_idx,
+                    table_id,
+                    first_key: key.to_vec(),
+                });
+                self.last_fence_sector = Some(sector_idx);
+            }
+            encode_entry_into(
+                &mut self.cur_sector[self.cur_pos..self.cur_pos + encoded_len],
+                table_id,
+                flags,
+                key,
+                val_slice,
+            );
+            self.cur_pos += encoded_len;
+            self.cur_count += 1;
+            self.index_entries.push((hash, sector_idx));
+        } else {
+            // Flush any open packed sector first so large entry starts on a 512 B boundary.
+            self.flush_packed_sector()?;
+
+            let total_bytes = LARGE_ENTRY_PREFIX_BYTES + encoded_len;
+            let total_sectors = total_bytes.div_ceil(SECTOR_SIZE);
+            if total_sectors > u16::MAX as usize {
+                return Err(Error::InvalidInput("large slab entry exceeds 32 MiB"));
+            }
+            let start_sector = self.data_sectors;
+            if self
+                .last_fence_sector
+                .is_none_or(|prev| start_sector - prev >= FENCE_STRIDE_SECTORS)
+            {
+                self.fences.push(SectorFence {
+                    sector_idx: start_sector,
+                    table_id,
+                    first_key: key.to_vec(),
+                });
+                self.last_fence_sector = Some(start_sector);
+            }
+
+            let mut buf = vec![0u8; total_sectors * SECTOR_SIZE];
+            encode_entry_into(
+                &mut buf[LARGE_ENTRY_PREFIX_BYTES..LARGE_ENTRY_PREFIX_BYTES + encoded_len],
+                table_id,
+                flags,
+                key,
+                val_slice,
+            );
+            let full_crc =
+                crc32c(&buf[LARGE_ENTRY_PREFIX_BYTES..LARGE_ENTRY_PREFIX_BYTES + encoded_len]);
+            buf[4..6].copy_from_slice(&SECTOR_MAGIC_LARGE.to_le_bytes());
+            buf[6..8].copy_from_slice(&(total_sectors as u16).to_le_bytes());
+            buf[8..12].copy_from_slice(&(encoded_len as u32).to_le_bytes());
+            buf[12..16].copy_from_slice(&full_crc.to_le_bytes());
+            let sec0_crc = crc32c(&buf[4..SECTOR_SIZE]);
+            buf[0..4].copy_from_slice(&sec0_crc.to_le_bytes());
+
+            let writer = self.writer.as_mut().ok_or(Error::Closed)?;
+            writer.write_all(&buf).map_err(|e| Error::Io {
+                errno: e.raw_os_error().unwrap_or(5),
+                context: "write large slab entry",
+            })?;
+            self.data_sectors = self
+                .data_sectors
+                .checked_add(total_sectors as u32)
+                .ok_or(Error::InvalidConfig("slab exceeds u32::MAX sectors"))?;
+            self.index_entries.push((hash, start_sector));
+        }
+
+        self.entry_count += 1;
+        self.has_prev = true;
+        self.prev_table = table_id;
+        self.prev_key.clear();
+        self.prev_key.extend_from_slice(key);
+        Ok(())
+    }
+
+    /// Convenience wrapper accepting an owned `SlabEntry`.
+    #[inline]
+    pub fn push_entry(&mut self, entry: SlabEntry) -> Result<()> {
+        self.push(entry.0, &entry.1, entry.2.as_deref())
+    }
+
+    fn flush_packed_sector(&mut self) -> Result<()> {
+        if self.cur_count == 0 {
+            return Ok(());
+        }
+        self.cur_sector[self.cur_pos..SECTOR_SIZE].fill(0);
+        self.cur_sector[4..6].copy_from_slice(&SECTOR_MAGIC_PACKED.to_le_bytes());
+        self.cur_sector[6..8].copy_from_slice(&self.cur_count.to_le_bytes());
+        self.cur_sector[8..12].copy_from_slice(&(self.cur_pos as u32).to_le_bytes());
+        let crc = crc32c(&self.cur_sector[4..SECTOR_SIZE]);
+        self.cur_sector[0..4].copy_from_slice(&crc.to_le_bytes());
+        let writer = self.writer.as_mut().ok_or(Error::Closed)?;
+        writer.write_all(&self.cur_sector).map_err(|e| Error::Io {
+            errno: e.raw_os_error().unwrap_or(5),
+            context: "write packed slab sector",
+        })?;
+        self.data_sectors = self
+            .data_sectors
+            .checked_add(1)
+            .ok_or(Error::InvalidConfig("slab exceeds u32::MAX sectors"))?;
+        self.cur_pos = SECTOR_HEADER_BYTES;
+        self.cur_count = 0;
+        Ok(())
+    }
+
+    /// Abort writing and remove the temporary slab file immediately.
+    pub fn abort(mut self) {
+        if self.writer.take().is_some() {
+            let _ = std::fs::remove_file(&self.tmp_path);
+        }
+    }
+
+    /// Finalize the slab: flush final packed sector, stream the CRC32C trailer, write the
+    /// 4 KiB header page at offset 0, `fsync` file, atomically rename into place, and
+    /// `fsync` the parent directory.
+    pub fn finish(mut self) -> Result<WrittenSlab> {
+        self.flush_packed_sector()?;
+
+        let mut writer = self.writer.take().ok_or(Error::Closed)?;
+
+        // Pad data region to a 4 KiB page boundary before writing the reopen trailer.
+        let data_end =
+            (SLAB_HEADER_BYTES as u64) + (self.data_sectors as u64) * (SECTOR_SIZE as u64);
+        let key_index_offset = align_up_u64(data_end, PAGE_SIZE as u64);
+        let data_pad = (key_index_offset - data_end) as usize;
+        if data_pad > 0 {
+            let zeros = [0u8; PAGE_SIZE];
+            writer
+                .write_all(&zeros[..data_pad])
+                .map_err(|e| Error::Io {
+                    errno: e.raw_os_error().unwrap_or(5),
+                    context: "pad slab data region",
+                })?;
+        }
+
+        // Stream compact reopen trailer directly to disk (avoids allocating a multi-GB Vec<u8>).
+        let key_index_bytes =
+            write_trailer_streaming(&mut writer, &self.index_entries, &self.fences)?;
+
+        let unpadded_total = key_index_offset + key_index_bytes;
+        let file_size = align_up_u64(unpadded_total, PAGE_SIZE as u64);
+        let tail_pad = (file_size - unpadded_total) as usize;
+        if tail_pad > 0 {
+            let zeros = [0u8; PAGE_SIZE];
+            writer
+                .write_all(&zeros[..tail_pad])
+                .map_err(|e| Error::Io {
+                    errno: e.raw_os_error().unwrap_or(5),
+                    context: "pad slab file tail",
+                })?;
+        }
+
+        let file = writer.into_inner().map_err(|e| Error::Io {
+            errno: e.error().raw_os_error().unwrap_or(5),
+            context: "flush slab writer",
+        })?;
+
+        // Write the finalized 4 KiB header page at offset 0.
+        let header_page = encode_header(
+            self.slab_id,
+            self.level,
+            self.checkpoint_block,
+            self.entry_count,
+            self.data_sectors,
+            key_index_offset,
+            key_index_bytes,
+        );
+        file.write_all_at(&header_page, 0).map_err(|e| Error::Io {
+            errno: e.raw_os_error().unwrap_or(5),
+            context: "write slab header",
+        })?;
+        file.sync_all().map_err(|e| Error::Io {
+            errno: e.raw_os_error().unwrap_or(5),
+            context: "fsync slab file",
+        })?;
+        drop(file);
+
+        // Atomic rename into final immutable path + fsync parent directory.
+        std::fs::rename(&self.tmp_path, &self.final_path).map_err(|e| Error::Io {
+            errno: e.raw_os_error().unwrap_or(5),
+            context: "rename slab file",
+        })?;
+        sync_dir(&self.dir)?;
+
+        let meta = SlabMeta {
+            slab_id: self.slab_id,
+            level: self.level,
+            checkpoint_block: self.checkpoint_block,
+            entry_count: self.entry_count,
+            data_sectors: self.data_sectors,
+            file_size,
+            key_index_offset,
+            key_index_bytes,
+            path: core::mem::take(&mut self.final_path),
+            fences: core::mem::take(&mut self.fences),
+        };
+        let index_entries = core::mem::take(&mut self.index_entries);
+        Ok(WrittenSlab {
+            meta,
+            index_entries,
+        })
+    }
+}
+
+impl Drop for BulkSlabWriter {
+    fn drop(&mut self) {
+        if self.writer.take().is_some() {
+            let _ = std::fs::remove_file(&self.tmp_path);
+        }
+    }
+}
+
 /// Write a sorted sequence of `(table_id, key, Option<value>)` entries into an immutable
 /// 512 B sector-aligned CRC32C slab file, `fsync` the file, atomically rename into place,
 /// and `fsync` the parent directory.
@@ -148,271 +527,25 @@ pub fn write_slab<I>(
 where
     I: IntoIterator<Item = (u8, Vec<u8>, Option<Vec<u8>>)>,
 {
-    let final_path = slab_path(dir, slab_id);
-    let tmp_path = dir.join(format!("slab_{slab_id:016x}.slab.tmp"));
-
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(&tmp_path)
-        .map_err(|e| Error::Io {
-            errno: e.raw_os_error().unwrap_or(5),
-            context: "create temp slab file",
-        })?;
-
-    let mut writer = BufWriter::with_capacity(256 * 1024, file);
-    // Reserve 4 KiB header page at offset 0 (filled in once data & trailer are written).
-    let zero_header = [0u8; SLAB_HEADER_BYTES];
-    writer.write_all(&zero_header).map_err(|e| Error::Io {
-        errno: e.raw_os_error().unwrap_or(5),
-        context: "write slab placeholder header",
-    })?;
-
-    let mut index_entries: Vec<(u64, u32)> = Vec::new();
-    let mut fences: Vec<SectorFence> = Vec::new();
-    let mut last_fence_sector: Option<u32> = None;
-
-    let mut cur_sector = [0u8; SECTOR_SIZE];
-    let mut cur_pos: usize = SECTOR_HEADER_BYTES;
-    let mut cur_count: u16 = 0;
-    let mut data_sectors: u32 = 0;
-    let mut entry_count: u64 = 0;
-
-    let mut prev_key: Option<(u8, Vec<u8>)> = None;
-
-    let flush_packed_sector = |writer: &mut BufWriter<File>,
-                               sector: &mut [u8; SECTOR_SIZE],
-                               pos: &mut usize,
-                               count: &mut u16,
-                               data_sectors: &mut u32|
-     -> Result<()> {
-        if *count == 0 {
-            return Ok(());
-        }
-        sector[*pos..SECTOR_SIZE].fill(0);
-        sector[4..6].copy_from_slice(&SECTOR_MAGIC_PACKED.to_le_bytes());
-        sector[6..8].copy_from_slice(&count.to_le_bytes());
-        sector[8..12].copy_from_slice(&(*pos as u32).to_le_bytes());
-        let crc = crc32c(&sector[4..SECTOR_SIZE]);
-        sector[0..4].copy_from_slice(&crc.to_le_bytes());
-        writer.write_all(sector).map_err(|e| Error::Io {
-            errno: e.raw_os_error().unwrap_or(5),
-            context: "write packed slab sector",
-        })?;
-        *data_sectors = data_sectors
-            .checked_add(1)
-            .ok_or(Error::InvalidConfig("slab exceeds u32::MAX sectors"))?;
-        *pos = SECTOR_HEADER_BYTES;
-        *count = 0;
-        Ok(())
+    let iter = entries.into_iter();
+    let expected = iter.size_hint().0;
+    let buf_bytes = if level >= 2 {
+        BulkSlabWriter::BULK_BUF_BYTES
+    } else {
+        BulkSlabWriter::FLUSH_BUF_BYTES
     };
-
-    for (table_id, key, value) in entries {
-        if key.len() > u16::MAX as usize {
-            return Err(Error::InvalidInput("slab key exceeds u16::MAX bytes"));
-        }
-        if let Some((pt, ref pk)) = prev_key {
-            let ord = pt.cmp(&table_id).then_with(|| pk.cmp(&key));
-            if ord != core::cmp::Ordering::Less {
-                return Err(Error::InvalidInput(
-                    "slab entries must be strictly sorted by (table_id, key)",
-                ));
-            }
-        }
-
-        let val_slice = value.as_deref().unwrap_or(&[]);
-        if val_slice.len() > (u32::MAX as usize - ENTRY_HEADER_BYTES - key.len()) {
-            return Err(Error::InvalidInput("slab value exceeds max length"));
-        }
-        let encoded_len = ENTRY_HEADER_BYTES + key.len() + val_slice.len();
-        let flags = if value.is_none() {
-            ENTRY_FLAG_TOMBSTONE
-        } else {
-            0
-        };
-        let hash = key_hash(table_id, &key);
-
-        if encoded_len <= MAX_PACKED_ENTRY_BYTES {
-            if cur_count > 0 && cur_pos + encoded_len > SECTOR_SIZE {
-                flush_packed_sector(
-                    &mut writer,
-                    &mut cur_sector,
-                    &mut cur_pos,
-                    &mut cur_count,
-                    &mut data_sectors,
-                )?;
-            }
-            let sector_idx = data_sectors;
-            if cur_count == 0
-                && last_fence_sector.is_none_or(|prev| sector_idx - prev >= FENCE_STRIDE_SECTORS)
-            {
-                fences.push(SectorFence {
-                    sector_idx,
-                    table_id,
-                    first_key: key.clone(),
-                });
-                last_fence_sector = Some(sector_idx);
-            }
-            encode_entry_into(
-                &mut cur_sector[cur_pos..cur_pos + encoded_len],
-                table_id,
-                flags,
-                &key,
-                val_slice,
-            );
-            cur_pos += encoded_len;
-            cur_count += 1;
-            index_entries.push((hash, sector_idx));
-        } else {
-            // Flush any open packed sector first so large entry starts on a 512 B boundary.
-            flush_packed_sector(
-                &mut writer,
-                &mut cur_sector,
-                &mut cur_pos,
-                &mut cur_count,
-                &mut data_sectors,
-            )?;
-
-            let total_bytes = LARGE_ENTRY_PREFIX_BYTES + encoded_len;
-            let total_sectors = total_bytes.div_ceil(SECTOR_SIZE);
-            if total_sectors > u16::MAX as usize {
-                return Err(Error::InvalidInput("large slab entry exceeds 32 MiB"));
-            }
-            let start_sector = data_sectors;
-            if last_fence_sector.is_none_or(|prev| start_sector - prev >= FENCE_STRIDE_SECTORS) {
-                fences.push(SectorFence {
-                    sector_idx: start_sector,
-                    table_id,
-                    first_key: key.clone(),
-                });
-                last_fence_sector = Some(start_sector);
-            }
-
-            let mut buf = vec![0u8; total_sectors * SECTOR_SIZE];
-            encode_entry_into(
-                &mut buf[LARGE_ENTRY_PREFIX_BYTES..LARGE_ENTRY_PREFIX_BYTES + encoded_len],
-                table_id,
-                flags,
-                &key,
-                val_slice,
-            );
-            let full_crc =
-                crc32c(&buf[LARGE_ENTRY_PREFIX_BYTES..LARGE_ENTRY_PREFIX_BYTES + encoded_len]);
-            buf[4..6].copy_from_slice(&SECTOR_MAGIC_LARGE.to_le_bytes());
-            buf[6..8].copy_from_slice(&(total_sectors as u16).to_le_bytes());
-            buf[8..12].copy_from_slice(&(encoded_len as u32).to_le_bytes());
-            buf[12..16].copy_from_slice(&full_crc.to_le_bytes());
-            let sec0_crc = crc32c(&buf[4..SECTOR_SIZE]);
-            buf[0..4].copy_from_slice(&sec0_crc.to_le_bytes());
-
-            writer.write_all(&buf).map_err(|e| Error::Io {
-                errno: e.raw_os_error().unwrap_or(5),
-                context: "write large slab entry",
-            })?;
-            data_sectors = data_sectors
-                .checked_add(total_sectors as u32)
-                .ok_or(Error::InvalidConfig("slab exceeds u32::MAX sectors"))?;
-            index_entries.push((hash, start_sector));
-        }
-
-        entry_count += 1;
-        prev_key = Some((table_id, key));
-    }
-
-    // Flush final packed sector if non-empty.
-    flush_packed_sector(
-        &mut writer,
-        &mut cur_sector,
-        &mut cur_pos,
-        &mut cur_count,
-        &mut data_sectors,
+    let mut writer = BulkSlabWriter::create_with_options(
+        dir,
+        slab_id,
+        level,
+        checkpoint_block,
+        expected,
+        buf_bytes,
     )?;
-
-    // Pad data region to a 4 KiB page boundary before writing the reopen trailer.
-    let data_end = (SLAB_HEADER_BYTES as u64) + (data_sectors as u64) * (SECTOR_SIZE as u64);
-    let key_index_offset = align_up_u64(data_end, PAGE_SIZE as u64);
-    let data_pad = (key_index_offset - data_end) as usize;
-    if data_pad > 0 {
-        let zeros = [0u8; PAGE_SIZE];
-        writer
-            .write_all(&zeros[..data_pad])
-            .map_err(|e| Error::Io {
-                errno: e.raw_os_error().unwrap_or(5),
-                context: "pad slab data region",
-            })?;
+    for (table_id, key, value) in iter {
+        writer.push(table_id, &key, value.as_deref())?;
     }
-
-    // Encode compact reopen trailer: magic + counts + (hash, sector_idx)* + fences* + crc32c.
-    let trailer = encode_trailer(&index_entries, &fences);
-    let key_index_bytes = trailer.len() as u64;
-    writer.write_all(&trailer).map_err(|e| Error::Io {
-        errno: e.raw_os_error().unwrap_or(5),
-        context: "write slab trailer",
-    })?;
-
-    let unpadded_total = key_index_offset + key_index_bytes;
-    let file_size = align_up_u64(unpadded_total, PAGE_SIZE as u64);
-    let tail_pad = (file_size - unpadded_total) as usize;
-    if tail_pad > 0 {
-        let zeros = [0u8; PAGE_SIZE];
-        writer
-            .write_all(&zeros[..tail_pad])
-            .map_err(|e| Error::Io {
-                errno: e.raw_os_error().unwrap_or(5),
-                context: "pad slab file tail",
-            })?;
-    }
-
-    let file = writer.into_inner().map_err(|e| Error::Io {
-        errno: e.error().raw_os_error().unwrap_or(5),
-        context: "flush slab writer",
-    })?;
-
-    // Write the finalized 4 KiB header page at offset 0.
-    let header_page = encode_header(
-        slab_id,
-        level,
-        checkpoint_block,
-        entry_count,
-        data_sectors,
-        key_index_offset,
-        key_index_bytes,
-    );
-    file.write_all_at(&header_page, 0).map_err(|e| Error::Io {
-        errno: e.raw_os_error().unwrap_or(5),
-        context: "write slab header",
-    })?;
-    file.sync_all().map_err(|e| Error::Io {
-        errno: e.raw_os_error().unwrap_or(5),
-        context: "fsync slab file",
-    })?;
-    drop(file);
-
-    // Atomic rename into final immutable path + fsync parent directory.
-    std::fs::rename(&tmp_path, &final_path).map_err(|e| Error::Io {
-        errno: e.raw_os_error().unwrap_or(5),
-        context: "rename slab file",
-    })?;
-    sync_dir(dir)?;
-
-    let meta = SlabMeta {
-        slab_id,
-        level,
-        checkpoint_block,
-        entry_count,
-        data_sectors,
-        file_size,
-        key_index_offset,
-        key_index_bytes,
-        path: final_path,
-        fences,
-    };
-    Ok(WrittenSlab {
-        meta,
-        index_entries,
-    })
+    writer.finish()
 }
 
 /// Open an existing immutable slab, verify header + trailer CRC32C, and return its
@@ -468,6 +601,51 @@ pub fn open_slab(dir: &Path, expected_slab_id: u64) -> Result<(SlabMeta, Vec<(u6
         fences,
     };
     Ok((meta, index_entries))
+}
+
+/// Read and CRC32C-verify only the compact `(key_hash, sector_idx)` trailer entries from an
+/// existing immutable slab on disk without decoding sector fences or retaining trailer hashes
+/// permanently in RAM.
+pub fn open_slab_trailer_only(
+    dir: &Path,
+    expected_slab_id: u64,
+) -> Result<Vec<SlabIndexEntry>> {
+    let path = slab_path(dir, expected_slab_id);
+    let file = File::open(&path).map_err(|e| Error::Io {
+        errno: e.raw_os_error().unwrap_or(5),
+        context: "open slab file for trailer",
+    })?;
+    let file_size = file
+        .metadata()
+        .map_err(|e| Error::Io {
+            errno: e.raw_os_error().unwrap_or(5),
+            context: "metadata slab file for trailer",
+        })?
+        .len();
+    if file_size < SLAB_HEADER_BYTES as u64 {
+        return Err(Error::Corrupt("slab file smaller than 4 KiB header"));
+    }
+
+    let mut header = [0u8; SLAB_HEADER_BYTES];
+    file.read_exact_at(&mut header, 0).map_err(|e| Error::Io {
+        errno: e.raw_os_error().unwrap_or(5),
+        context: "read slab header for trailer",
+    })?;
+    let hdr = decode_header(&header)?;
+    if hdr.slab_id != expected_slab_id {
+        return Err(Error::Corrupt("slab header slab_id mismatch"));
+    }
+    if hdr.key_index_offset + hdr.key_index_bytes > file_size {
+        return Err(Error::Corrupt("slab trailer extends past EOF"));
+    }
+
+    let mut trailer = vec![0u8; hdr.key_index_bytes as usize];
+    file.read_exact_at(&mut trailer, hdr.key_index_offset)
+        .map_err(|e| Error::Io {
+            errno: e.raw_os_error().unwrap_or(5),
+            context: "read slab trailer only",
+        })?;
+    decode_trailer_entries_only(&trailer, hdr.entry_count)
 }
 
 /// Inspect a single 512 B data sector read from disk, verifying its CRC32C checksum first.
@@ -869,32 +1047,72 @@ fn decode_header(page: &[u8; SLAB_HEADER_BYTES]) -> Result<ParsedHeader> {
     })
 }
 
-fn encode_trailer(index_entries: &[(u64, u32)], fences: &[SectorFence]) -> Vec<u8> {
-    let fence_bytes: usize = fences.iter().map(|f| 7 + f.first_key.len()).sum();
-    let total = 8 + 8 + 4 + index_entries.len() * 12 + fence_bytes + 4;
-    let mut out = Vec::with_capacity(total);
-    out.extend_from_slice(&SLAB_TRAILER_MAGIC);
-    out.extend_from_slice(&(index_entries.len() as u64).to_le_bytes());
-    out.extend_from_slice(&(fences.len() as u32).to_le_bytes());
-    for &(hash, sector_idx) in index_entries {
-        out.extend_from_slice(&hash.to_le_bytes());
-        out.extend_from_slice(&sector_idx.to_le_bytes());
+fn write_trailer_streaming(
+    writer: &mut BufWriter<File>,
+    index_entries: &[(u64, u32)],
+    fences: &[SectorFence],
+) -> Result<u64> {
+    let mut header = [0u8; 20];
+    header[0..8].copy_from_slice(&SLAB_TRAILER_MAGIC);
+    header[8..16].copy_from_slice(&(index_entries.len() as u64).to_le_bytes());
+    header[16..20].copy_from_slice(&(fences.len() as u32).to_le_bytes());
+
+    let mut crc = crc32c(&header);
+    writer.write_all(&header).map_err(|e| Error::Io {
+        errno: e.raw_os_error().unwrap_or(5),
+        context: "write slab trailer header",
+    })?;
+    let mut written: u64 = 20;
+
+    // Stream index entries in 340-entry (4080 B) stack batches for fast SIMD CRC32C & zero heap copy.
+    const BATCH_ENTRIES: usize = 340;
+    let mut batch = [0u8; BATCH_ENTRIES * 12];
+    for chunk in index_entries.chunks(BATCH_ENTRIES) {
+        let mut pos = 0usize;
+        for &(hash, sector_idx) in chunk {
+            batch[pos..pos + 8].copy_from_slice(&hash.to_le_bytes());
+            batch[pos + 8..pos + 12].copy_from_slice(&sector_idx.to_le_bytes());
+            pos += 12;
+        }
+        let slice = &batch[..pos];
+        crc = crc32c_update(crc, slice);
+        writer.write_all(slice).map_err(|e| Error::Io {
+            errno: e.raw_os_error().unwrap_or(5),
+            context: "write slab trailer entries",
+        })?;
+        written += pos as u64;
     }
+
     for f in fences {
-        out.extend_from_slice(&f.sector_idx.to_le_bytes());
-        out.push(f.table_id);
-        out.extend_from_slice(&(f.first_key.len() as u16).to_le_bytes());
-        out.extend_from_slice(&f.first_key);
+        let mut fhdr = [0u8; 7];
+        fhdr[0..4].copy_from_slice(&f.sector_idx.to_le_bytes());
+        fhdr[4] = f.table_id;
+        fhdr[5..7].copy_from_slice(&(f.first_key.len() as u16).to_le_bytes());
+        crc = crc32c_update(crc, &fhdr);
+        crc = crc32c_update(crc, &f.first_key);
+        writer.write_all(&fhdr).map_err(|e| Error::Io {
+            errno: e.raw_os_error().unwrap_or(5),
+            context: "write slab trailer fence header",
+        })?;
+        writer.write_all(&f.first_key).map_err(|e| Error::Io {
+            errno: e.raw_os_error().unwrap_or(5),
+            context: "write slab trailer fence key",
+        })?;
+        written += (7 + f.first_key.len()) as u64;
     }
-    let crc = crc32c(&out);
-    out.extend_from_slice(&crc.to_le_bytes());
-    out
+
+    writer.write_all(&crc.to_le_bytes()).map_err(|e| Error::Io {
+        errno: e.raw_os_error().unwrap_or(5),
+        context: "write slab trailer crc",
+    })?;
+    written += 4;
+    Ok(written)
 }
 
-fn decode_trailer(
+fn verify_and_decode_trailer_entries(
     buf: &[u8],
     expected_entries: u64,
-) -> Result<(Vec<SlabIndexEntry>, Vec<SectorFence>)> {
+) -> Result<(Vec<SlabIndexEntry>, usize, usize)> {
     if buf.len() < 24 {
         return Err(Error::Corrupt("slab trailer too short"));
     }
@@ -945,6 +1163,21 @@ fn decode_trailer(
         index_entries.push((hash, sec));
         o += 12;
     }
+    Ok((index_entries, fence_count, o))
+}
+
+fn decode_trailer_entries_only(buf: &[u8], expected_entries: u64) -> Result<Vec<SlabIndexEntry>> {
+    let (index_entries, _, _) = verify_and_decode_trailer_entries(buf, expected_entries)?;
+    Ok(index_entries)
+}
+
+fn decode_trailer(
+    buf: &[u8],
+    expected_entries: u64,
+) -> Result<(Vec<SlabIndexEntry>, Vec<SectorFence>)> {
+    let (index_entries, fence_count, mut o) =
+        verify_and_decode_trailer_entries(buf, expected_entries)?;
+    let crc_off = buf.len() - 4;
     let mut fences = Vec::with_capacity(fence_count);
     for _ in 0..fence_count {
         if o + 7 > crc_off {
@@ -1035,6 +1268,65 @@ mod tests {
         let mut cursor_corrupt = SlabCursor::open_all(&reopened).unwrap();
         assert!(matches!(
             cursor_corrupt.next_entry(),
+            Err(Error::ChecksumMismatch { .. })
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bulk_slab_writer_streaming_and_open_slab_trailer_only() {
+        let dir = std::env::temp_dir().join(format!(
+            "evmdb_disk_bulk_slab_test_{}_{}",
+            std::process::id(),
+            tempodb_primitives::fast_hash64(3, b"bulk_slab")
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut writer = BulkSlabWriter::create_with_capacity(&dir, 42, 2, 100, 1200).unwrap();
+        for i in 0..1000u32 {
+            let k = format!("key_{i:06}").into_bytes();
+            let v = if i == 500 {
+                vec![0xAB; 4_200] // large multi-sector value
+            } else {
+                format!("val_{i:06}").into_bytes()
+            };
+            writer.push(0, &k, Some(&v)).unwrap();
+        }
+        // Unsorted push must be rejected.
+        assert!(matches!(
+            writer.push(0, b"key_000000", Some(b"dup")),
+            Err(Error::InvalidInput(_))
+        ));
+        assert_eq!(writer.entry_count(), 1000);
+        let written = writer.finish().unwrap();
+        assert_eq!(written.meta.level, 2);
+        assert_eq!(written.meta.entry_count, 1000);
+
+        // open_slab_trailer_only must return identical index entries and verify CRC32C.
+        let trailer_only = open_slab_trailer_only(&dir, 42).unwrap();
+        assert_eq!(trailer_only, written.index_entries);
+
+        // Drop without finish must clean up temp file.
+        {
+            let mut aborted = BulkSlabWriter::create(&dir, 99, 2, 100).unwrap();
+            aborted.push(0, b"tmp_key", Some(b"tmp_val")).unwrap();
+        }
+        assert!(!dir.join("slab_0000000000000063.slab.tmp").exists());
+        assert!(!slab_path(&dir, 99).exists());
+
+        // Corrupt a byte in the trailer and verify open_slab_trailer_only rejects it.
+        let f = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&written.meta.path)
+            .unwrap();
+        f.write_all_at(&[0xFF; 4], written.meta.key_index_offset + 24)
+            .unwrap();
+        drop(f);
+        assert!(matches!(
+            open_slab_trailer_only(&dir, 42),
             Err(Error::ChecksumMismatch { .. })
         ));
 

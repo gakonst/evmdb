@@ -9,8 +9,9 @@ pub mod merkle_slab;
 pub mod overlay;
 
 pub use evmdb_trie::{
-    EvmdbTrie, EvmdbTrieConfig, EvmdbTrieStats, HashedStateDelta, StateDelta, UndoDelta,
-    decode_account_rlp, decode_slot_rlp, encode_account_rlp, encode_slot_rlp,
+    CoLocatedRevealCache, CoLocatedRevealProvider, EvmdbTrie, EvmdbTrieConfig, EvmdbTrieStats,
+    HashedStateDelta, ScopedRevealCacheProvider, StateDelta, UndoDelta, decode_account_rlp,
+    decode_slot_rlp, encode_account_rlp, encode_slot_rlp,
 };
 pub use merkle_slab::{
     ACCOUNT_SCOPE_KEY, DiskMerkleSlabs, InMemoryMerkleSlabs, MerkleSlabBackend, MerkleSlabStats,
@@ -809,5 +810,485 @@ mod tests {
             trie = EvmdbTrie::reopen_with_backend(cfg, reopened_backend, &meta).unwrap();
             assert_eq!(trie.state_root().unwrap(), oracle.state_root());
         }
+    }
+
+    /// Build ground-truth co-located SubtreeSummary hints from RefStateOracle for a set of
+    /// addresses and slots (simulating co-located 4 KiB radix pages containing leaf state).
+    fn build_oracle_hints_for_shards_and_storages(
+        oracle: &RefStateOracle,
+        all_addrs: &[Address],
+        all_slots: &[SlotKey],
+        target_shards: &[u8],
+        target_storages: &[Address],
+    ) -> Vec<(tempodb_primitives::H256, Vec<SubtreeSummary>)> {
+        use std::collections::BTreeMap;
+        use tempodb_primitives::H256;
+        use tempodb_r3::LeafVal;
+
+        let mut hints: Vec<(H256, Vec<SubtreeSummary>)> = Vec::new();
+
+        // Account 2-nibble bucket summaries for every bucket in target_shards.
+        let mut buckets: BTreeMap<(u8, u8), Vec<(H256, LeafVal)>> = BTreeMap::new();
+        for &addr in all_addrs {
+            let ha = keccak256(addr.as_bytes());
+            let n0 = ha.nibble(0);
+            if !target_shards.contains(&n0) {
+                continue;
+            }
+            if let Some(acc) = oracle.get_account(&addr) {
+                let n1 = ha.nibble(1);
+                let lv = encode_account_rlp(&acc).unwrap();
+                buckets.entry((n0, n1)).or_default().push((ha, lv));
+            }
+        }
+        let mut acct_summaries = Vec::new();
+        for ((n0, n1), mut leaves) in buckets {
+            leaves.sort_by_key(|(k, _)| *k);
+            acct_summaries.push(SubtreeSummary {
+                scope_key: ACCOUNT_SCOPE_KEY,
+                prefix: PrefixNibbles::from_two_nibbles(n0, n1),
+                root_hash: H256::ZERO,
+                inline_len: 0,
+                inline_bytes: [0u8; 32],
+                child_mask: 0,
+                leaves,
+            });
+        }
+        hints.push((H256(ACCOUNT_SCOPE_KEY), acct_summaries));
+
+        // Storage summaries for each target contract (full scope EMPTY prefix).
+        for &addr in target_storages {
+            let ha = keccak256(addr.as_bytes());
+            let mut leaves = Vec::new();
+            for &slot in all_slots {
+                let v = oracle.get_slot(&addr, &slot);
+                if !v.is_zero() {
+                    let hs = keccak256(slot.as_be_bytes());
+                    let lv = encode_slot_rlp(&v).unwrap();
+                    leaves.push((hs, lv));
+                }
+            }
+            leaves.sort_by_key(|(k, _)| *k);
+            let sr = oracle.storage_root(&addr);
+            hints.push((
+                ha,
+                vec![SubtreeSummary {
+                    scope_key: ha.0,
+                    prefix: PrefixNibbles::EMPTY,
+                    root_hash: sr,
+                    inline_len: 0,
+                    inline_bytes: [0u8; 32],
+                    child_mask: 0,
+                    leaves,
+                }],
+            ));
+        }
+
+        hints
+    }
+
+    /// Requirement (c): EvmdbTrie consumes pre-populated co-located reveal hints from RAM with
+    /// ZERO additional disk reads to DiskMerkleSlabs and matches RefStateOracle bit-for-bit!
+    #[test]
+    fn colocated_reveal_hints_zero_extra_disk_io_bit_exact_vs_oracle() {
+        let dir = temp_slab_dir("colocated_zero_io");
+        let mut rng = Prng::from_seed(0xC010_CA7E);
+        let addrs: Vec<Address> = (1u64..=120).map(Address::from_u64).collect();
+        let slots: Vec<SlotKey> = (1u64..=64).map(U256::from_u64).collect();
+
+        let mut oracle = RefStateOracle::new();
+        let cfg = EvmdbTrieConfig {
+            max_ram_bytes: 32 * 1024,
+            worker_threads: 4,
+            nodes_per_shard: 256,
+            large_storage_threshold: 32,
+        };
+
+        // Seed 120 accounts + storage (including addrs[0] as a ResidentLarge contract with 48 slots).
+        {
+            let backend = DiskMerkleSlabs::open(&dir).unwrap();
+            let mut trie = EvmdbTrie::new(cfg, backend).unwrap();
+            let mut genesis = StateDelta::new();
+            for (i, &addr) in addrs.iter().enumerate() {
+                genesis.put_account(addr, make_account(&mut rng, i as u64 + 1));
+                let n_slots = if i == 0 { 48 } else { 4 };
+                for (s, &slot) in slots.iter().enumerate().take(n_slots) {
+                    genesis.put_slot(addr, slot, U256::from_u64((i * 100 + s + 1) as u64));
+                }
+            }
+            apply_to_oracle(&mut oracle, &genesis);
+            let r1 = trie.apply_delta(1, &genesis).unwrap();
+            assert_eq!(r1, oracle.state_root());
+
+            let meta = trie.checkpoint_to_slabs(1, keccak256(b"blk1")).unwrap();
+            assert_eq!(meta.state_root, oracle.state_root());
+        }
+
+        // Cold reopen from DiskMerkleSlabs: every shard & storage trie starts ColdBlinded/Blinded!
+        let (mut reopened, _meta) = EvmdbTrie::reopen_from_dir(&dir, cfg).unwrap();
+        assert_eq!(reopened.state_root().unwrap(), oracle.state_root());
+        assert_eq!(reopened.backend().stats().reveal_batches, 0);
+        assert_eq!(reopened.backend().stats().io_ops_submitted, 0);
+        assert_eq!(reopened.backend().stats().bytes_read, 0);
+
+        // Pick target accounts spanning both ResidentLarge (addrs[0]) and ResidentSmall contracts.
+        let targets = [addrs[0], addrs[1], addrs[7], addrs[19], addrs[42]];
+        let mut target_shards: Vec<u8> = targets
+            .iter()
+            .map(|a| keccak256(a.as_bytes()).nibble(0))
+            .collect();
+        target_shards.sort_unstable();
+        target_shards.dedup();
+
+        // Pre-populate co-located reveal hints for those shards & contracts.
+        let hints = build_oracle_hints_for_shards_and_storages(
+            &oracle,
+            &addrs,
+            &slots,
+            &target_shards,
+            &targets,
+        );
+        reopened.prepopulate_reveal_hints(&hints);
+        assert!(reopened.reveal_cache().ram_bytes() > 0);
+
+        // 1. Cold point lookups (accounts + large & small storage slots) MUST hit 0 disk IO!
+        for &addr in &targets {
+            assert_eq!(
+                reopened.get_account(&addr).unwrap(),
+                oracle.get_account(&addr)
+            );
+            assert_eq!(
+                reopened.get_slot(&addr, &slots[0]).unwrap(),
+                oracle.get_slot(&addr, &slots[0])
+            );
+        }
+        assert_eq!(reopened.backend().stats().reveal_batches, 0);
+        assert_eq!(reopened.backend().stats().io_ops_submitted, 0);
+        assert_eq!(reopened.backend().stats().bytes_read, 0);
+        assert_eq!(reopened.backend().stats().summaries_read, 0);
+
+        // 2. Apply a mutating block touching all 5 target accounts (including large storage slot
+        // updates, zero-deletion, and account balance/nonce updates) with ZERO disk reads!
+        let mut d2 = StateDelta::new();
+        d2.put_account(targets[0], make_account(&mut rng, 9001));
+        d2.put_slot(targets[0], slots[0], U256::from_u64(0xDEAD_BEEF));
+        d2.put_slot(targets[0], slots[5], U256::ZERO); // zero-delete on large storage
+        d2.put_slot(targets[0], slots[60], U256::from_u64(777_777)); // new slot on large storage
+        d2.put_account(targets[1], make_account(&mut rng, 9002));
+        d2.put_slot(targets[1], slots[1], U256::from_u64(123_456));
+        d2.put_slot(targets[2], slots[2], U256::ZERO);
+        d2.destroy_account(targets[3]);
+        d2.put_account(targets[4], make_account(&mut rng, 9005));
+
+        apply_to_oracle(&mut oracle, &d2);
+        let got_r2 = reopened.apply_delta(2, &d2).unwrap();
+        assert_eq!(
+            got_r2,
+            oracle.state_root(),
+            "bit-exact mismatch after co-located hint reveal + apply_delta"
+        );
+
+        // ZERO disk reads to DiskMerkleSlabs occurred throughout the entire reveal + mutation!
+        let slab_stats = reopened.backend().stats();
+        assert_eq!(slab_stats.reveal_batches, 0);
+        assert_eq!(slab_stats.reveal_queries, 0);
+        assert_eq!(slab_stats.summaries_read, 0);
+        assert_eq!(slab_stats.io_ops_submitted, 0);
+        assert_eq!(slab_stats.bytes_read, 0);
+
+        let trie_stats = reopened.stats();
+        assert_eq!(trie_stats.cold_reveal_batches, 0);
+        assert!(trie_stats.reveal_cache_hits > 0);
+        assert!(trie_stats.resident_ram_bytes <= cfg.max_ram_bytes);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Verify bounded-RAM CLOCK eviction works cleanly with pre-populated reveal hints
+    /// (evicting unused hints with zero disk writes) AND stale hints are invalidated on mutation.
+    #[test]
+    fn colocated_reveal_cache_bounded_ram_clock_eviction_and_stale_invalidation() {
+        let mut rng = Prng::from_seed(0xC10C_4147);
+        let addrs: Vec<Address> = (1u64..=80).map(Address::from_u64).collect();
+        let slots: Vec<SlotKey> = (1u64..=12).map(U256::from_u64).collect();
+
+        let mut oracle = RefStateOracle::new();
+        let cfg = EvmdbTrieConfig {
+            max_ram_bytes: 16 * 1024,
+            worker_threads: 2,
+            nodes_per_shard: 256,
+            large_storage_threshold: 32,
+        };
+        let mut trie = EvmdbTrie::new(cfg, InMemoryMerkleSlabs::new()).unwrap();
+
+        let mut d1 = StateDelta::new();
+        for (i, &addr) in addrs.iter().enumerate() {
+            d1.put_account(addr, make_account(&mut rng, i as u64 + 1));
+            for (s, &slot) in slots.iter().enumerate().take(3) {
+                d1.put_slot(addr, slot, U256::from_u64((i * 10 + s + 1) as u64));
+            }
+        }
+        apply_to_oracle(&mut oracle, &d1);
+        assert_eq!(trie.apply_delta(1, &d1).unwrap(), oracle.state_root());
+        assert!(trie.resident_ram_bytes() <= cfg.max_ram_bytes);
+
+        // Pre-populate a large batch of speculative hints pushing RAM well above max_ram_bytes.
+        let all_shards: Vec<u8> = (0u8..16).collect();
+        let hints = build_oracle_hints_for_shards_and_storages(
+            &oracle,
+            &addrs,
+            &slots,
+            &all_shards,
+            &addrs,
+        );
+        trie.prepopulate_reveal_hints(&hints);
+        assert!(trie.resident_ram_bytes() > cfg.max_ram_bytes);
+        let slabs_before = trie.backend().stats().slabs_written;
+
+        // CLOCK eviction must shed unused hints first and strictly restore max_ram_bytes.
+        let evicted = trie.enforce_ram_budget(1).unwrap();
+        assert!(evicted > 0);
+        assert!(trie.resident_ram_bytes() <= cfg.max_ram_bytes);
+        assert!(trie.stats().reveal_cache_evictions > 0);
+        // Dropping pure read-only hints must not write extra slabs when resident trie already fit.
+        assert_eq!(trie.backend().stats().slabs_written, slabs_before);
+
+        // Now test stale-hint invalidation:
+        // 1. Pre-populate hints for addrs[0]'s shard + storage.
+        let target = addrs[0];
+        let target_shard = keccak256(target.as_bytes()).nibble(0);
+        let pre_mut_hints = build_oracle_hints_for_shards_and_storages(
+            &oracle,
+            &addrs,
+            &slots,
+            &[target_shard],
+            &[target],
+        );
+        trie.prepopulate_reveal_hints(&pre_mut_hints);
+
+        // 2. Mutate addrs[0] -> must invalidate the pre-mutation hints for addrs[0]!
+        let mut d2 = StateDelta::new();
+        d2.put_account(target, make_account(&mut rng, 55_555));
+        d2.put_slot(target, slots[0], U256::from_u64(999_999));
+        apply_to_oracle(&mut oracle, &d2);
+        assert_eq!(trie.apply_delta(2, &d2).unwrap(), oracle.state_root());
+
+        // 3. Checkpoint and cold reopen; then mutate addrs[0] again WITHOUT re-populating hints
+        //    and verify fresh post-block-2 state is loaded bit-for-bit!
+        let meta = trie.checkpoint_to_slabs(2, keccak256(b"b2")).unwrap();
+        let reopened_backend = trie.backend().reopen_from_existing().unwrap();
+        let mut reopened = EvmdbTrie::reopen_with_backend(cfg, reopened_backend, &meta).unwrap();
+
+        let mut d3 = StateDelta::new();
+        d3.put_slot(target, slots[1], U256::from_u64(888_888));
+        apply_to_oracle(&mut oracle, &d3);
+        assert_eq!(reopened.apply_delta(3, &d3).unwrap(), oracle.state_root());
+        assert_eq!(
+            reopened.get_slot(&target, &slots[0]).unwrap(),
+            U256::from_u64(999_999)
+        );
+        assert_eq!(
+            reopened.get_slot(&target, &slots[1]).unwrap(),
+            U256::from_u64(888_888)
+        );
+    }
+
+    /// Verify ParallelR3 directly consumes CoLocatedRevealCache::scoped_provider with zero disk I/O
+    /// and computes bit-exact Ethereum MPT roots.
+    #[test]
+    fn parallel_r3_consumes_scoped_colocated_reveal_provider_bit_exact() {
+        use std::collections::BTreeMap;
+        use tempodb_primitives::H256;
+        use tempodb_r3::{LeafVal, NoopReveal, ParallelR3};
+
+        let mut rng = Prng::from_seed(0xA3C0_10CA);
+        let addrs: Vec<Address> = (1u64..=64).map(Address::from_u64).collect();
+        let mut oracle = RefStateOracle::new();
+
+        let mut r3 = ParallelR3::new(256);
+        let mut noop = NoopReveal;
+        let mut per_nibble: [BTreeMap<H256, LeafVal>; 16] =
+            core::array::from_fn(|_| BTreeMap::new());
+
+        for (i, &addr) in addrs.iter().enumerate() {
+            let acc = make_account(&mut rng, i as u64 + 1);
+            oracle.put_account(addr, Some(acc));
+            let ha = keccak256(addr.as_bytes());
+            let lv = encode_account_rlp(&acc).unwrap();
+            r3.upsert(&ha, lv, 1, &mut noop).unwrap();
+            per_nibble[ha.nibble(0) as usize].insert(ha, lv);
+        }
+        assert_eq!(r3.compute_root(2).unwrap(), oracle.state_root());
+
+        // Evict cold subtrees inside ParallelR3 into 32-byte blinded stubs!
+        r3.set_watermarks(1, 2);
+        let evicted = r3.evict_all(2);
+        assert!(evicted > 0);
+
+        // Populate CoLocatedRevealCache with 1-nibble summaries (simulating co-located radix pages).
+        let mut cache = CoLocatedRevealCache::new();
+        let mut summaries = Vec::new();
+        for (n0, map) in per_nibble.into_iter().enumerate() {
+            if !map.is_empty() {
+                summaries.push(SubtreeSummary {
+                    scope_key: ACCOUNT_SCOPE_KEY,
+                    prefix: PrefixNibbles::from_one_nibble(n0 as u8),
+                    root_hash: H256::ZERO,
+                    inline_len: 0,
+                    inline_bytes: [0u8; 32],
+                    child_mask: 0,
+                    leaves: map.into_iter().collect(),
+                });
+            }
+        }
+        cache.insert_hints(&[(H256(ACCOUNT_SCOPE_KEY), summaries)]);
+
+        // Upsert mutations into blinded ParallelR3 using CoLocatedRevealCache::scoped_provider!
+        let mut provider = cache.scoped_provider(ACCOUNT_SCOPE_KEY);
+        for &addr in addrs.iter().take(12) {
+            let acc = make_account(&mut rng, 9999);
+            oracle.put_account(addr, Some(acc));
+            let ha = keccak256(addr.as_bytes());
+            let lv = encode_account_rlp(&acc).unwrap();
+            r3.upsert(&ha, lv, 3, &mut provider).unwrap();
+        }
+        assert_eq!(r3.compute_root(2).unwrap(), oracle.state_root());
+        assert!(cache.hits() > 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn read_proc_rss_mib() -> (f64, f64) {
+        let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+        let mut hwm_kib = 0u64;
+        let mut rss_kib = 0u64;
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("VmHWM:") {
+                hwm_kib = rest
+                    .split_whitespace()
+                    .next()
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0);
+            } else if let Some(rest) = line.strip_prefix("VmRSS:") {
+                rss_kib = rest
+                    .split_whitespace()
+                    .next()
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0);
+            }
+        }
+        (hwm_kib as f64 / 1024.0, rss_kib as f64 / 1024.0)
+    }
+
+    /// Measure Peak RSS (< 500 MiB) and 10 blocks x 1,000 txs root_ms on 500k storage slots.
+    #[test]
+    fn scale_500k_slots_peak_rss_and_10_blocks_root_ms() {
+        use std::time::Instant;
+        use tempodb_primitives::H256;
+
+        let dir = temp_slab_dir("scale_500k");
+        let n_slots = 500_000usize;
+        let contract = Address::from_u64(0x5000_0001);
+        let h_contract = keccak256(contract.as_bytes());
+
+        // Precompute 500k hashed slots once (using compact hashed delta for fast ingest).
+        let mut hashed_slots = Vec::with_capacity(n_slots);
+        for i in 0..n_slots as u64 {
+            hashed_slots.push(keccak256(&i.to_le_bytes()));
+        }
+
+        let cfg = EvmdbTrieConfig {
+            max_ram_bytes: 512 * 1024 * 1024,
+            worker_threads: 16,
+            nodes_per_shard: 1024,
+            large_storage_threshold: 256,
+        };
+        let backend = DiskMerkleSlabs::open(&dir).unwrap();
+        let mut trie = EvmdbTrie::new(cfg, backend).unwrap();
+
+        let t_seed = Instant::now();
+        let mut genesis = HashedStateDelta::new();
+        genesis.put_account(
+            h_contract,
+            Account {
+                nonce: 1,
+                balance: U256::from_u64(1_000_000),
+                storage_root: EMPTY_ROOT_HASH,
+                code_hash: EMPTY_CODE_HASH,
+            },
+        );
+        genesis.storage.reserve(n_slots);
+        for (i, &hs) in hashed_slots.iter().enumerate() {
+            genesis.put_slot(h_contract, hs, U256::from_u64(i as u64 + 1));
+        }
+        let gen_root = trie.apply_hashed_delta(1, &genesis).unwrap();
+        drop(genesis);
+        let seed_ms = t_seed.elapsed().as_secs_f64() * 1000.0;
+        assert_ne!(gen_root, EMPTY_ROOT_HASH);
+
+        // Pre-build 10 blocks x 1,000 txs (2 dirty storage slots per tx = 2,000 slot updates/block
+        // + 1 contract account update/block).
+        let mut rng = Prng::from_seed(0x500B_10CC);
+        let mut blocks: Vec<HashedStateDelta> = Vec::with_capacity(10);
+        for blk in 2u64..=11 {
+            let mut d = HashedStateDelta::new();
+            for t in 0..1_000usize {
+                let s1 = hashed_slots[(rng.next_u64() as usize) % n_slots];
+                let s2 = hashed_slots[(rng.next_u64() as usize) % n_slots];
+                d.put_slot(h_contract, s1, U256::from_u64(blk * 100_000 + t as u64 + 1));
+                d.put_slot(h_contract, s2, U256::from_u64(blk * 100_000 + t as u64 + 50_001));
+            }
+            blocks.push(d);
+        }
+
+        let t_blocks = Instant::now();
+        let mut last_root = H256::ZERO;
+        for (i, d) in blocks.iter().enumerate() {
+            last_root = trie.apply_hashed_delta(2 + i as u64, d).unwrap();
+        }
+        let blocks_ms = t_blocks.elapsed().as_secs_f64() * 1000.0;
+        assert_ne!(last_root, gen_root);
+
+        #[cfg(target_os = "linux")]
+        let (hwm_mib, rss_mib) = read_proc_rss_mib();
+        #[cfg(not(target_os = "linux"))]
+        let (hwm_mib, rss_mib) = (0.0, 0.0);
+
+        let logical_mib = trie.resident_ram_bytes() as f64 / (1024.0 * 1024.0);
+        println!(
+            "500k slots warm: seed={seed_ms:.1}ms, 10x1000tx root_ms={blocks_ms:.2}ms ({:.2}ms/blk), VmHWM={hwm_mib:.1}MiB, VmRSS={rss_mib:.1}MiB, logical={logical_mib:.1}MiB",
+            blocks_ms / 10.0
+        );
+
+        // Also verify checkpoint -> cold reopen -> hydrate_blinded_storage -> 10 more blocks
+        // keeps Peak RSS strictly bounded (< 500 MiB) and fast!
+        let meta = trie
+            .checkpoint_to_slabs(11, keccak256(b"ckpt_500k"))
+            .unwrap();
+        drop(trie);
+
+        let mut reopened = EvmdbTrie::reopen_from_slabs(&dir, &meta, cfg).unwrap();
+        let t_reopen_blocks = Instant::now();
+        let mut r2 = H256::ZERO;
+        for (i, d) in blocks.iter().enumerate() {
+            r2 = reopened.apply_hashed_delta(12 + i as u64, d).unwrap();
+        }
+        let reopen_blocks_ms = t_reopen_blocks.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(r2, last_root);
+
+        #[cfg(target_os = "linux")]
+        let (hwm_after_mib, rss_after_mib) = read_proc_rss_mib();
+        #[cfg(not(target_os = "linux"))]
+        let (hwm_after_mib, rss_after_mib) = (0.0, 0.0);
+
+        println!(
+            "500k slots cold-reopen+hydrate+10x1000tx: total={reopen_blocks_ms:.2}ms, VmHWM={hwm_after_mib:.1}MiB, VmRSS={rss_after_mib:.1}MiB"
+        );
+
+        assert!(
+            hwm_after_mib < 500.0,
+            "Peak RSS {hwm_after_mib:.1} MiB exceeded 500 MiB budget!"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -139,9 +139,11 @@ enum SlabSlot<T> {
     Occupied(T),
 }
 
-/// Fixed-capacity O(1) object slab with intrusive free list. Never reallocates.
+/// Fixed-capacity O(1) object slab with intrusive free list.
+/// Never reallocates during `alloc()`; callers may explicitly expand capacity
+/// in-place via `grow()` while preserving all existing live slot indices.
 pub struct StaticSlab<T> {
-    slots: Box<[SlabSlot<T>]>,
+    slots: Vec<SlabSlot<T>>,
     free_head: u32,
     live: u32,
     name: &'static str,
@@ -173,11 +175,34 @@ impl<T> StaticSlab<T> {
             slots.push(SlabSlot::Vacant { next_free });
         }
         Self {
-            slots: slots.into_boxed_slice(),
+            slots,
             free_head: if cap > 0 { 0 } else { FREE_END },
             live: 0,
             name,
         }
+    }
+
+    /// Grow slab capacity in-place to `new_cap`, preserving every existing live slot index.
+    pub fn grow(&mut self, new_cap: usize) {
+        let old_cap = self.slots.len();
+        if new_cap <= old_cap {
+            return;
+        }
+        assert!(
+            new_cap < u32::MAX as usize,
+            "StaticSlab capacity must fit in u32"
+        );
+        self.slots.reserve_exact(new_cap - old_cap);
+        let old_free_head = self.free_head;
+        for i in old_cap..new_cap {
+            let next_free = if i + 1 < new_cap {
+                (i + 1) as u32
+            } else {
+                old_free_head
+            };
+            self.slots.push(SlabSlot::Vacant { next_free });
+        }
+        self.free_head = old_cap as u32;
     }
 
     #[inline]
@@ -256,13 +281,13 @@ impl<T> StaticSlab<T> {
 
     pub fn clear(&mut self) {
         let cap = self.slots.len();
-        for i in 0..cap {
+        for (i, slot) in self.slots.iter_mut().enumerate() {
             let next_free = if i + 1 < cap {
                 (i + 1) as u32
             } else {
                 FREE_END
             };
-            self.slots[i] = SlabSlot::Vacant { next_free };
+            *slot = SlabSlot::Vacant { next_free };
         }
         self.free_head = if cap > 0 { 0 } else { FREE_END };
         self.live = 0;

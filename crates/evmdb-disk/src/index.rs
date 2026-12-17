@@ -276,8 +276,12 @@ impl FingerprintIndex {
             None => false,
         };
         if !fits_last {
-            self.segments
-                .push(IndexSegment::with_expected_entries(entries.len()));
+            let new_seg = IndexSegment::with_expected_entries(entries.len());
+            if self.segments.len() == 1 && self.segments[0].len == 0 {
+                self.segments[0] = new_seg;
+            } else {
+                self.segments.push(new_seg);
+            }
         }
         let seg = self
             .segments
