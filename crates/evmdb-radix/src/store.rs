@@ -163,6 +163,7 @@ impl StoreStatsAtomic {
 
 type AccountHintPair = (Option<AccountWithRoot>, Option<PageRevealHint>);
 type StorageHintPair = (Option<U256>, Option<PageRevealHint>);
+type PartitionedStorageWorkerOut = (Vec<(u32, U256)>, Vec<(H256, PageRevealHint)>);
 type FlushedPartitionItem = (u64, u64, u64, BuiltPartitionImage);
 
 /// Direct zero-alloc state view API exposed by `EvmdbRadixStore`.
@@ -932,6 +933,263 @@ impl EvmdbRadixStore {
         Ok(merged)
     }
 
+    /// Partition-owned parallel batched storage lookup eliminating cross-worker `RwLock`
+    /// contention, cross-worker duplicate 4 KiB page reads, and unnecessary `PageRevealHint`
+    /// zeroing/copying.
+    ///
+    /// - Partitions input keys across `0..256` via a 2-pass CSR counting sort (1 `Vec<u32>` alloc).
+    /// - Dispatches up to `min(num_workers, 16)` persistent `io_uring` workers where each worker
+    ///   exclusively owns contiguous partitions `p_start..p_end`.
+    /// - Acquires each partition's `RwLock::read()` once for all keys in that partition, issues
+    ///   one deduplicated pipelined `io_uring` batch across all cold misses for its partitions,
+    ///   and only calls `extract_reveal_hint` once per unique cold page when `collect_hints` is
+    ///   `true`.
+    pub fn get_batch_storage_partitioned(
+        &self,
+        keys: &[(H256, H256)],
+        collect_hints: bool,
+    ) -> Result<(Vec<Option<U256>>, Vec<(H256, PageRevealHint)>)> {
+        if keys.is_empty() {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        if self.has_active_forks.load(Ordering::Acquire) || keys.len() > u32::MAX as usize {
+            let pairs = self.get_batch_storage_with_hints(keys)?;
+            let mut values = Vec::with_capacity(pairs.len());
+            let mut hints = Vec::new();
+            for (&(h_addr, _), (val, hint_opt)) in keys.iter().zip(pairs) {
+                values.push(val);
+                if collect_hints
+                    && let Some(hint) = hint_opt
+                {
+                    hints.push((h_addr, hint));
+                }
+            }
+            return Ok((values, hints));
+        }
+
+        // 1. 2-pass CSR counting sort over all 256 partitions (single Vec<u32> allocation).
+        let mut counts = [0u32; PARTITIONS];
+        for &(_, h_slot) in keys {
+            counts[storage_partition(&h_slot)] += 1;
+        }
+        let mut offsets = [0u32; PARTITIONS + 1];
+        let mut running = 0u32;
+        for p in 0..PARTITIONS {
+            offsets[p] = running;
+            running += counts[p];
+        }
+        offsets[PARTITIONS] = running;
+
+        let mut cursors = [0u32; PARTITIONS];
+        cursors.copy_from_slice(&offsets[..PARTITIONS]);
+        let mut sorted_indices = vec![0u32; keys.len()];
+        for (i, &(_, h_slot)) in keys.iter().enumerate() {
+            let p = storage_partition(&h_slot);
+            let dst = cursors[p] as usize;
+            sorted_indices[dst] = i as u32;
+            cursors[p] = (dst + 1) as u32;
+        }
+
+        // 2. Dispatch across up to 16 persistent io_uring workers with disjoint partition ranges.
+        let active = self.workers.num_threads().clamp(1, 16);
+        let outputs: Vec<Mutex<Option<Result<PartitionedStorageWorkerOut>>>> =
+            (0..active).map(|_| Mutex::new(None)).collect();
+
+        self.workers.execute_n(active, |wid, _| {
+            let p_start = wid * PARTITIONS / active;
+            let p_end = (wid + 1) * PARTITIONS / active;
+            let worker_start = offsets[p_start] as usize;
+            let worker_end = offsets[p_end] as usize;
+            if worker_start == worker_end {
+                return;
+            }
+
+            let res: Result<PartitionedStorageWorkerOut> = (|| {
+                let worker_keys = worker_end - worker_start;
+                let mut local_hits: Vec<(u32, U256)> =
+                    Vec::with_capacity((worker_keys / 4).max(16));
+                let mut local_hints: Vec<(H256, PageRevealHint)> = if collect_hints {
+                    Vec::with_capacity((worker_keys / 8).max(8))
+                } else {
+                    Vec::new()
+                };
+                let mut misses: Vec<(u8, u32, u32)> =
+                    Vec::with_capacity((worker_keys / 4).max(16));
+                let mut l0_hits = 0u64;
+                let mut cache_hits = 0u64;
+                let mut bloom_skips = 0u64;
+
+                for p in p_start..p_end {
+                    let lo = offsets[p] as usize;
+                    let hi = offsets[p + 1] as usize;
+                    if lo == hi {
+                        continue;
+                    }
+
+                    let guard = self.partitions[p].read().map_err(|_| Error::Closed)?;
+                    let has_l0_storage = guard.l0.storage_len() > 0;
+                    let has_cache = guard.page_cache.capacity() > 0;
+
+                    for &orig_idx in &sorted_indices[lo..hi] {
+                        let (h_addr, h_slot) = &keys[orig_idx as usize];
+                        if has_l0_storage
+                            && let Some(rec) = guard.l0.get_storage(h_addr, h_slot)
+                        {
+                            if let Some(val) = rec.to_value() {
+                                local_hits.push((orig_idx, val));
+                            }
+                            l0_hits += 1;
+                            continue;
+                        }
+                        if !guard.stor_bloom.may_contain_storage(h_addr, h_slot) {
+                            bloom_skips += 1;
+                            continue;
+                        }
+                        let mut prefix16 = [0u8; 16];
+                        prefix16.copy_from_slice(&h_slot.0[0..16]);
+                        let Some((first_page, last_page)) =
+                            guard.stor_fences.lookup_page_range(&prefix16)
+                        else {
+                            bloom_skips += 1;
+                            continue;
+                        };
+
+                        let mut resolved_from_cache = false;
+                        if has_cache {
+                            for page_idx in first_page..=last_page {
+                                if let Some(cached) = guard.page_cache.get(page_idx) {
+                                    let hdr =
+                                        verify_page(cached, PageKind::StorageL2, p as u8, page_idx)?;
+                                    if let Some(rec) = search_storage_page_verified(
+                                        cached, &hdr, h_addr, h_slot,
+                                    ) {
+                                        if let Some(val) = rec.to_value() {
+                                            local_hits.push((orig_idx, val));
+                                        }
+                                        if collect_hints {
+                                            local_hints.push((
+                                                *h_addr,
+                                                extract_reveal_hint(cached, &hdr),
+                                            ));
+                                        }
+                                        cache_hits += 1;
+                                        resolved_from_cache = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        if resolved_from_cache {
+                            continue;
+                        }
+
+                        for page_idx in first_page..=last_page {
+                            misses.push((p as u8, page_idx, orig_idx));
+                        }
+                    }
+                }
+
+                if l0_hits > 0 {
+                    self.stats.l0_hits.fetch_add(l0_hits, Ordering::Relaxed);
+                }
+                if cache_hits > 0 {
+                    self.stats
+                        .cache_hits
+                        .fetch_add(cache_hits, Ordering::Relaxed);
+                }
+                if bloom_skips > 0 {
+                    self.stats
+                        .bloom_skips
+                        .fetch_add(bloom_skips, Ordering::Relaxed);
+                }
+
+                if !misses.is_empty() {
+                    misses.sort_unstable_by_key(|&(p, pg, _)| ((p as u64) << 32) | (pg as u64));
+                    let mut reqs: Vec<PageReadReq> = Vec::with_capacity(misses.len());
+                    let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(misses.len());
+                    let mut idx = 0usize;
+                    while idx < misses.len() {
+                        let (p, pg, _) = misses[idx];
+                        let start = idx;
+                        idx += 1;
+                        while idx < misses.len() && misses[idx].0 == p && misses[idx].1 == pg {
+                            idx += 1;
+                        }
+                        let tag = reqs.len();
+                        reqs.push(PageReadReq {
+                            part_id: p,
+                            page_idx: pg,
+                            user_tag: tag,
+                        });
+                        ranges.push((start, idx));
+                    }
+
+                    self.stats
+                        .nvme_pages_read
+                        .fetch_add(reqs.len() as u64, Ordering::Relaxed);
+                    self.stats.nvme_batches.fetch_add(1, Ordering::Relaxed);
+
+                    read_pages_on_current_thread(
+                        self.store_id,
+                        self.config.prefer_uring,
+                        self.config.ring_depth.max(WORKER_RING_DEPTH),
+                        &self.live_gens,
+                        |p| self.get_partition_slot(p),
+                        &reqs,
+                        |req_idx, page_bytes| {
+                            let req = reqs[req_idx];
+                            let hdr = verify_page(
+                                page_bytes,
+                                PageKind::StorageL2,
+                                req.part_id,
+                                req.page_idx,
+                            )?;
+                            let (lo, hi) = ranges[req_idx];
+                            if collect_hints {
+                                let hint = extract_reveal_hint(page_bytes, &hdr);
+                                let (first_h_addr, _) = keys[misses[lo].2 as usize];
+                                local_hints.push((first_h_addr, hint));
+                            }
+                            for &(_, _, orig_idx) in &misses[lo..hi] {
+                                let (h_addr, h_slot) = &keys[orig_idx as usize];
+                                if let Some(rec) = search_storage_page_verified(
+                                    page_bytes, &hdr, h_addr, h_slot,
+                                ) && let Some(val) = rec.to_value()
+                                {
+                                    local_hits.push((orig_idx, val));
+                                }
+                            }
+                            Ok(())
+                        },
+                    )?;
+                }
+
+                Ok((local_hits, local_hints))
+            })();
+
+            if let Ok(mut g) = outputs[wid].lock() {
+                *g = Some(res);
+            }
+        });
+
+        // 3. Scatter only Some(val) hits into the flat output vector.
+        let mut values: Vec<Option<U256>> = vec![None; keys.len()];
+        let mut hints: Vec<(H256, PageRevealHint)> = Vec::new();
+        for slot in outputs {
+            if let Some(res) = slot.into_inner().map_err(|_| Error::Closed)? {
+                let (worker_hits, worker_hints) = res?;
+                for (orig_idx, val) in worker_hits {
+                    values[orig_idx as usize] = Some(val);
+                }
+                if collect_hints {
+                    hints.extend(worker_hints);
+                }
+            }
+        }
+
+        Ok((values, hints))
+    }
+
     // -----------------------------------------------------------------------
     // Per-Partition Sliced Compaction & Direct Streaming Sorted Bulk-Ingest
     // -----------------------------------------------------------------------
@@ -1450,11 +1708,7 @@ impl EvmdbStateView for EvmdbRadixStore {
     }
 
     fn get_batch_storage(&self, keys: &[(H256, H256)]) -> Result<Vec<Option<U256>>> {
-        Ok(self
-            .get_batch_storage_with_hints(keys)?
-            .into_iter()
-            .map(|(v, _)| v)
-            .collect())
+        Ok(self.get_batch_storage_partitioned(keys, false)?.0)
     }
 
     fn prefetch_batch(&self, keys: &[StateKey]) -> Result<PrefetchStats> {
@@ -1799,5 +2053,204 @@ fn cleanup_orphan_partition_files(dir: &Path, active_gens: &[u64; PARTITIONS]) {
         {
             let _ = std::fs::remove_file(entry.path());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempodb_primitives::keccak256;
+
+    struct TempStoreDir(PathBuf);
+
+    impl TempStoreDir {
+        fn new(tag: &str) -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(1);
+            let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "evmdb_radix_store_{tag}_{}_{n}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("create temp store dir");
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempStoreDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn slot_in_partition(part: u8, salt: u64) -> H256 {
+        let mut h = keccak256(&[&[part], &salt.to_le_bytes()[..]].concat());
+        h.0[0] = part;
+        h
+    }
+
+    #[test]
+    fn partitioned_batch_storage_matches_with_hints_across_all_256_partitions() {
+        let tmp = TempStoreDir::new("partitioned_storage");
+        let mut cfg = RadixConfig::new(&tmp.0);
+        cfg.num_workers = 8;
+        let store = EvmdbRadixStore::open(cfg).expect("open store");
+
+        let addr_a = keccak256(b"contract_a");
+        let addr_b = keccak256(b"contract_b");
+
+        let mut l2_storage = Vec::with_capacity(PARTITIONS * 3);
+        let mut query_keys = Vec::with_capacity(PARTITIONS * 5 + 64);
+        let mut expected = Vec::with_capacity(PARTITIONS * 5 + 64);
+
+        // Populate present, L0-overwritten, and L0-tombstoned L2 keys across all 256 partitions.
+        for p in 0..PARTITIONS {
+            let part = p as u8;
+            let s_present = slot_in_partition(part, 1);
+            let s_overwritten = slot_in_partition(part, 2);
+            let s_tombstoned = slot_in_partition(part, 3);
+
+            l2_storage.push(DiskStorageRecord::new(
+                addr_a,
+                s_present,
+                U256::from_u64(10_000 + p as u64),
+            ));
+            l2_storage.push(DiskStorageRecord::new(
+                addr_a,
+                s_overwritten,
+                U256::from_u64(20_000 + p as u64),
+            ));
+            l2_storage.push(DiskStorageRecord::new(
+                addr_b,
+                s_tombstoned,
+                U256::from_u64(30_000 + p as u64),
+            ));
+        }
+
+        store
+            .bulk_ingest_accounts_and_storage(
+                core::iter::empty(),
+                l2_storage,
+                100,
+                keccak256(b"ckpt_100"),
+                keccak256(b"root_100"),
+                100,
+            )
+            .expect("bulk ingest");
+
+        // Apply L0 overwrites, L0 tombstones, and L0-only inserts across all 256 partitions.
+        for p in 0..PARTITIONS {
+            let part = p as u8;
+            let s_overwritten = slot_in_partition(part, 2);
+            let s_tombstoned = slot_in_partition(part, 3);
+            let s_l0_only = slot_in_partition(part, 5);
+
+            store
+                .put_storage_hashed(addr_a, s_overwritten, U256::from_u64(90_000 + p as u64))
+                .expect("put l0 overwrite");
+            store
+                .put_storage_hashed(addr_b, s_tombstoned, U256::ZERO)
+                .expect("put l0 tombstone");
+            store
+                .put_storage_hashed(addr_b, s_l0_only, U256::from_u64(50_000 + p as u64))
+                .expect("put l0 only");
+        }
+
+        // Build interleaved query mix covering all 256 partitions in scrambled order.
+        for step in 0..PARTITIONS {
+            let p = (step * 73 + 19) % PARTITIONS;
+            let part = p as u8;
+            query_keys.push((addr_a, slot_in_partition(part, 1)));
+            expected.push(Some(U256::from_u64(10_000 + p as u64)));
+
+            query_keys.push((addr_a, slot_in_partition(part, 2)));
+            expected.push(Some(U256::from_u64(90_000 + p as u64)));
+
+            query_keys.push((addr_b, slot_in_partition(part, 3)));
+            expected.push(None);
+
+            query_keys.push((addr_a, slot_in_partition(part, 4)));
+            expected.push(None);
+
+            query_keys.push((addr_b, slot_in_partition(part, 5)));
+            expected.push(Some(U256::from_u64(50_000 + p as u64)));
+        }
+        // Append duplicate present queries to verify intra-partition page deduplication.
+        for p in 0..64usize {
+            query_keys.push((addr_a, slot_in_partition(p as u8, 1)));
+            expected.push(Some(U256::from_u64(10_000 + p as u64)));
+        }
+
+        // Empty batch sanity check.
+        let (empty_vals, empty_hints) = store
+            .get_batch_storage_partitioned(&[], true)
+            .expect("empty batch");
+        assert!(empty_vals.is_empty());
+        assert!(empty_hints.is_empty());
+
+        // Compare against reference get_batch_storage_with_hints.
+        let baseline = store
+            .get_batch_storage_with_hints(&query_keys)
+            .expect("baseline batch");
+        let baseline_vals: Vec<Option<U256>> = baseline.iter().map(|&(v, _)| v).collect();
+        assert_eq!(baseline_vals, expected);
+
+        let (vals_no_hints, hints_off) = store
+            .get_batch_storage_partitioned(&query_keys, false)
+            .expect("partitioned collect_hints=false");
+        assert_eq!(vals_no_hints, baseline_vals);
+        assert!(hints_off.is_empty());
+
+        store.reset_stats();
+        let (vals_with_hints, hints_on) = store
+            .get_batch_storage_partitioned(&query_keys, true)
+            .expect("partitioned collect_hints=true");
+        assert_eq!(vals_with_hints, baseline_vals);
+
+        let mut baseline_page_hints: HashMap<(u8, u32), PageRevealHint> = HashMap::new();
+        for &(_, hint_opt) in &baseline {
+            if let Some(hint) = hint_opt {
+                baseline_page_hints.insert((hint.partition_id, hint.page_idx), hint);
+            }
+        }
+        let mut partitioned_page_hints: HashMap<(u8, u32), PageRevealHint> = HashMap::new();
+        for &(_, hint) in &hints_on {
+            partitioned_page_hints.insert((hint.partition_id, hint.page_idx), hint);
+        }
+        assert_eq!(hints_on.len(), partitioned_page_hints.len());
+        assert_eq!(partitioned_page_hints, baseline_page_hints);
+
+        let st = store.stats();
+        assert_eq!(st.l0_hits, (PARTITIONS * 3) as u64);
+        assert!(st.nvme_pages_read >= PARTITIONS as u64);
+        assert!(st.nvme_batches >= 1);
+
+        // Verify active-fork fallback stays 100% bit-for-bit identical as well.
+        let fork_slot = slot_in_partition(42, 1);
+        let diff = ForkDiff {
+            block_number: 101,
+            storage: vec![(addr_a, fork_slot, U256::from_u64(777_777))],
+            ..Default::default()
+        };
+        let fork_id = store
+            .apply_fork_diff(ForkId::CANONICAL, diff)
+            .expect("apply fork diff");
+        store.set_active_fork(fork_id).expect("set active fork");
+
+        let fork_baseline = store
+            .get_batch_storage_with_hints(&query_keys)
+            .expect("fork baseline");
+        let fork_baseline_vals: Vec<Option<U256>> =
+            fork_baseline.iter().map(|&(v, _)| v).collect();
+        let (fork_part_vals, fork_part_hints_off) = store
+            .get_batch_storage_partitioned(&query_keys, false)
+            .expect("fork partitioned no hints");
+        let (fork_part_vals_on, fork_part_hints_on) = store
+            .get_batch_storage_partitioned(&query_keys, true)
+            .expect("fork partitioned with hints");
+        assert_eq!(fork_part_vals, fork_baseline_vals);
+        assert!(fork_part_hints_off.is_empty());
+        assert_eq!(fork_part_vals_on, fork_baseline_vals);
+        assert!(!fork_part_hints_on.is_empty());
     }
 }
